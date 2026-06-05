@@ -1,5 +1,5 @@
-from mexc_client import get_ticker, get_account_asset
-from arbitrage_bot import run
+from api.mexc import get_ticker, get_account_asset
+from live.arbitrage_bot import run
 
 
 if __name__ == "__main__":
