@@ -1,0 +1,982 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CryptoBot v2.0 — Live Dashboard</title>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/chartjs-adapter-date-fns@3/dist/chartjs-adapter-date-fns.bundle.min.js"></script>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body {
+  font-family: 'Inter', -apple-system, sans-serif;
+  background: #0B0F19;
+  color: #F3F4F6;
+  min-height: 100vh;
+  padding: 20px 24px;
+}
+
+/* Scrollbar */
+::-webkit-scrollbar { width: 6px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: #1F2937; border-radius: 3px; }
+
+/* Header */
+.header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 16px 24px;
+  background: #161B26;
+  border-radius: 12px;
+  border: 1px solid #1F2937;
+  margin-bottom: 20px;
+}
+.header-left { display: flex; align-items: center; gap: 16px; }
+.logo {
+  width: 36px; height: 36px;
+  background: linear-gradient(135deg, #10B981, #059669);
+  border-radius: 10px;
+  display: flex; align-items: center; justify-content: center;
+  font-weight: 800; font-size: 16px; color: #fff;
+}
+.header-title { font-weight: 700; font-size: 18px; color: #F3F4F6; }
+.header-status {
+  display: flex; align-items: center; gap: 6px;
+  font-size: 12px; font-weight: 600; text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+.status-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+.status-dot.running { background: #10B981; box-shadow: 0 0 8px rgba(16,185,129,0.5); }
+.status-dot.stopped { background: #EF4444; }
+.status-label { color: #9CA3AF; }
+.status-label.running { color: #10B981; }
+.status-label.stopped { color: #EF4444; }
+
+.header-center { display: flex; align-items: center; gap: 32px; }
+.header-stat { text-align: center; }
+.header-stat-value { font-weight: 700; font-size: 16px; }
+.header-stat-label { font-size: 11px; color: #9CA3AF; text-transform: uppercase; letter-spacing: 0.5px; margin-top: 2px; }
+
+.emergency-btn {
+  background: #991B1B;
+  color: #fff;
+  border: 1px solid #DC2626;
+  padding: 10px 24px;
+  border-radius: 8px;
+  cursor: pointer;
+  font-weight: 700;
+  font-size: 14px;
+  font-family: 'Inter', sans-serif;
+  display: flex; align-items: center; gap: 8px;
+  transition: all 0.2s;
+  white-space: nowrap;
+}
+.emergency-btn:hover { background: #DC2626; box-shadow: 0 0 20px rgba(220,38,38,0.3); }
+
+.trading-btn {
+  background: #065F46;
+  color: #fff;
+  border: 1px solid #10B981;
+  padding: 10px 24px;
+  border-radius: 8px;
+  cursor: pointer;
+  font-weight: 700;
+  font-size: 14px;
+  font-family: 'Inter', sans-serif;
+  display: flex; align-items: center; gap: 8px;
+  transition: all 0.2s;
+  white-space: nowrap;
+}
+.trading-btn:hover { background: #10B981; box-shadow: 0 0 20px rgba(16,185,129,0.3); }
+.trading-btn.active { background: #065F46; border-color: #10B981; }
+.trading-btn.active:hover { background: #059669; }
+
+.coins-btn {
+  background: #1F2937;
+  color: #F3F4F6;
+  border: 1px solid #374151;
+  padding: 10px 20px;
+  border-radius: 8px;
+  cursor: pointer;
+  font-weight: 600;
+  font-size: 13px;
+  font-family: 'Inter', sans-serif;
+  display: flex; align-items: center; gap: 8px;
+  transition: all 0.2s;
+  white-space: nowrap;
+}
+.coins-btn:hover { background: #374151; border-color: #4B5563; }
+
+.settings-btn {
+  background: transparent;
+  color: #9CA3AF;
+  border: 1px solid #374151;
+  padding: 10px 14px;
+  border-radius: 8px;
+  cursor: pointer;
+  font-size: 18px;
+  font-family: 'Inter', sans-serif;
+  display: flex; align-items: center;
+  transition: all 0.2s;
+}
+.settings-btn:hover { background: #1F2937; color: #F3F4F6; }
+
+/* Stats Row */
+.stats-row {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 12px;
+  margin-bottom: 20px;
+}
+.stat-card {
+  background: #161B26;
+  border: 1px solid #1F2937;
+  border-radius: 10px;
+  padding: 16px 20px;
+}
+.stat-card-label { font-size: 11px; color: #9CA3AF; text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 4px; }
+.stat-card-value { font-weight: 700; font-size: 20px; }
+.stat-card-value.positive { color: #10B981; }
+.stat-card-value.negative { color: #EF4444; }
+.stat-card-sub { font-size: 12px; color: #9CA3AF; margin-top: 2px; }
+
+/* Section Title */
+.section-title {
+  font-weight: 600; font-size: 14px;
+  color: #9CA3AF; text-transform: uppercase; letter-spacing: 0.5px;
+  margin-bottom: 12px; margin-top: 24px;
+}
+
+/* Active Positions Grid */
+.positions-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(380px, 1fr));
+  gap: 12px;
+  margin-bottom: 8px;
+}
+.position-card {
+  background: #161B26;
+  border: 1px solid #1F2937;
+  border-radius: 10px;
+  padding: 16px 20px;
+  transition: border-color 0.2s;
+}
+.position-card:hover { border-color: #374151; }
+.position-card-header {
+  display: flex; justify-content: space-between; align-items: center;
+  margin-bottom: 12px;
+}
+.position-symbol {
+  font-weight: 700; font-size: 16px;
+}
+.position-side {
+  font-size: 11px; font-weight: 700; text-transform: uppercase;
+  padding: 3px 10px; border-radius: 4px; letter-spacing: 0.5px;
+}
+.position-side.long { background: rgba(16,185,129,0.15); color: #10B981; }
+.position-side.short { background: rgba(239,68,68,0.15); color: #EF4444; }
+.position-pnl {
+  font-weight: 700; font-size: 16px; text-align: right;
+}
+.position-pnl.positive { color: #10B981; }
+.position-pnl.negative { color: #EF4444; }
+.position-pnl-label { font-size: 11px; color: #9CA3AF; }
+
+.position-details {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.position-detail-item { }
+.position-detail-label { font-size: 11px; color: #9CA3AF; }
+.position-detail-value { font-weight: 500; font-size: 13px; margin-top: 1px; }
+.position-detail-value.positive { color: #10B981; }
+.position-detail-value.negative { color: #EF4444; }
+.position-progress-bar {
+  margin-top: 12px;
+  height: 3px;
+  background: #1F2937;
+  border-radius: 2px;
+  overflow: hidden;
+}
+.position-progress-fill {
+  height: 100%;
+  border-radius: 2px;
+  transition: width 1s linear;
+}
+.position-progress-fill.positive { background: #10B981; }
+.position-progress-fill.negative { background: #EF4444; }
+
+/* Table */
+.table-wrap {
+  background: #161B26;
+  border: 1px solid #1F2937;
+  border-radius: 10px;
+  overflow: hidden;
+  margin-bottom: 24px;
+}
+table { width: 100%; border-collapse: collapse; }
+thead th {
+  text-align: left;
+  padding: 10px 16px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #9CA3AF;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  background: #131926;
+  border-bottom: 1px solid #1F2937;
+}
+tbody td {
+  padding: 10px 16px;
+  font-size: 13px;
+  border-bottom: 1px solid #1F2937;
+}
+tbody tr:last-child td { border-bottom: none; }
+tbody tr:hover { background: rgba(255,255,255,0.02); }
+td.positive { color: #10B981; }
+td.negative { color: #EF4444; }
+td.open-status { 
+  font-size: 11px; font-weight: 600; text-transform: uppercase;
+  padding: 2px 8px; border-radius: 4px; display: inline-block;
+}
+td.open-status.open { background: rgba(16,185,129,0.15); color: #10B981; }
+td.open-status.closed { background: rgba(156,163,175,0.15); color: #9CA3AF; }
+.close-btn {
+  font-size: 11px; font-weight: 600;
+  color: #EF4444; cursor: pointer;
+  padding: 4px 12px; border: 1px solid #EF4444;
+  border-radius: 4px; background: transparent;
+  font-family: 'Inter', sans-serif;
+  transition: all 0.2s;
+}
+.close-btn:hover { background: #EF4444; color: #fff; }
+
+.clickable { cursor: pointer; transition: background 0.15s; }
+.clickable:hover { background: rgba(255,255,255,0.04); }
+
+.chart-modal {
+  position: fixed; top: 0; left: 0; right: 0; bottom: 0;
+  background: rgba(0,0,0,0.7);
+  z-index: 2000;
+  display: none;
+  align-items: center; justify-content: center;
+  padding: 20px;
+}
+.chart-modal.active { display: flex; }
+.chart-modal-content {
+  background: #161B26;
+  border: 1px solid #1F2937;
+  border-radius: 12px;
+  width: 100%;
+  max-width: 900px;
+  max-height: 90vh;
+  overflow-y: auto;
+  padding: 24px;
+}
+.chart-modal-header {
+  display: flex; justify-content: space-between; align-items: center;
+  margin-bottom: 16px;
+}
+.chart-modal-title { font-weight: 700; font-size: 18px; }
+.chart-modal-close {
+  background: none; border: none; color: #9CA3AF; font-size: 24px;
+  cursor: pointer; padding: 0 4px;
+}
+.chart-modal-close:hover { color: #F3F4F6; }
+.chart-wrap { position: relative; width: 100%; height: 400px; }
+.chart-stats {
+  display: grid; grid-template-columns: repeat(4, 1fr);
+  gap: 12px; margin-top: 16px;
+}
+
+/* Modal */
+.modal-overlay {
+  display: none;
+  position: fixed; top: 0; left: 0; right: 0; bottom: 0;
+  background: rgba(0,0,0,0.6);
+  z-index: 1000;
+  align-items: center; justify-content: center;
+}
+.modal-overlay.active { display: flex; }
+.modal {
+  background: #161B26;
+  border: 1px solid #1F2937;
+  border-radius: 12px;
+  padding: 28px 32px;
+  max-width: 420px;
+  width: 90%;
+}
+.modal h3 { font-size: 18px; margin-bottom: 12px; }
+.modal p { font-size: 14px; color: #9CA3AF; margin-bottom: 20px; line-height: 1.5; }
+.modal-actions { display: flex; gap: 12px; justify-content: flex-end; }
+.modal-btn {
+  padding: 10px 24px;
+  border-radius: 8px;
+  font-weight: 600;
+  font-size: 14px;
+  cursor: pointer;
+  font-family: 'Inter', sans-serif;
+  border: none;
+  transition: all 0.2s;
+}
+.modal-btn.cancel { background: #1F2937; color: #F3F4F6; }
+.modal-btn.cancel:hover { background: #374151; }
+.modal-btn.danger { background: #DC2626; color: #fff; }
+.modal-btn.danger:hover { background: #EF4444; }
+
+/* Empty state */
+.empty-state {
+  text-align: center;
+  padding: 60px 20px;
+  color: #9CA3AF;
+}
+.empty-state-icon { font-size: 48px; margin-bottom: 16px; opacity: 0.3; }
+.empty-state-text { font-size: 15px; }
+
+/* PnL flash animation */
+@keyframes flash-green { 0%, 100% { color: #10B981; } 50% { color: #6EE7B7; } }
+@keyframes flash-red { 0%, 100% { color: #EF4444; } 50% { color: #FCA5A5; } }
+.flash-pnl-up { animation: flash-green 0.3s ease; }
+.flash-pnl-down { animation: flash-red 0.3s ease; }
+
+/* Responsive */
+@media (max-width: 768px) {
+  body { padding: 12px; }
+  .header { flex-wrap: wrap; gap: 12px; }
+  .header-center { order: 3; width: 100%; justify-content: space-around; }
+  .stats-row { grid-template-columns: repeat(2, 1fr); }
+  .positions-grid { grid-template-columns: 1fr; }
+  thead th, tbody td { padding: 8px 10px; font-size: 12px; }
+  .emergency-btn { padding: 8px 16px; font-size: 12px; }
+}
+</style>
+</head>
+<body>
+
+<!-- Header -->
+<div class="header">
+  <div class="header-left">
+    <div class="logo">C</div>
+    <div>
+      <div class="header-title">CryptoBot v2.0</div>
+      <div class="header-status">
+        <span class="status-dot" id="statusDot"></span>
+        <span class="status-label" id="statusLabel">RUNNING</span>
+      </div>
+    </div>
+  </div>
+  <div class="header-center">
+    <div class="header-stat">
+      <div class="header-stat-value" id="hBalance">$0.00</div>
+      <div class="header-stat-label">Balance</div>
+    </div>
+    <div class="header-stat">
+      <div class="header-stat-value" id="hDayPnL">$0.00</div>
+      <div class="header-stat-label" id="hDayPnLLabel">Day PnL</div>
+    </div>
+  </div>
+  <button class="trading-btn" id="tradingBtn">
+    <span id="tradingIcon">▶</span> <span id="tradingLabel">Start Trading</span>
+  </button>
+  <button class="coins-btn" id="coinsBtn">
+    <span>🪙</span> <span id="coinsLabel">All</span>
+  </button>
+  <button class="settings-btn" id="settingsBtn">
+    <span>⚙</span>
+  </button>
+  <button class="emergency-btn" id="emergencyBtn">
+    <span>🛑</span> Stop
+  </button>
+</div>
+
+<!-- Stats Row -->
+<div class="stats-row">
+  <div class="stat-card">
+    <div class="stat-card-label">Open Positions</div>
+    <div class="stat-card-value" id="sOpenCount">0</div>
+    <div class="stat-card-sub" id="sOpenChange">—</div>
+  </div>
+  <div class="stat-card">
+    <div class="stat-card-label">Winrate</div>
+    <div class="stat-card-value" id="sWinrate">0%</div>
+    <div class="stat-card-sub" id="sWinrateSub">—</div>
+  </div>
+  <div class="stat-card">
+    <div class="stat-card-label">Total PnL</div>
+    <div class="stat-card-value" id="sTotalPnL">$0.00</div>
+    <div class="stat-card-sub" id="sTotalPnLSub">—</div>
+  </div>
+  <div class="stat-card">
+    <div class="stat-card-label">0-Fee Coins</div>
+    <div class="stat-card-value" id="sCoinCount">0</div>
+    <div class="stat-card-sub" id="sCoinCountSub">—</div>
+  </div>
+</div>
+
+<!-- Active Positions -->
+<div class="section-title">Активні позиції</div>
+<div class="positions-grid" id="positionsGrid"></div>
+
+<!-- All Positions Table -->
+<div class="section-title">Всі позиції</div>
+<div class="table-wrap">
+  <table>
+    <thead>
+      <tr>
+        <th>Монета</th>
+        <th>Статус</th>
+        <th>Час відкриття</th>
+        <th>Ціна входу</th>
+        <th>Поточна / Ціна закриття</th>
+        <th>PnL ($)</th>
+        <th>PnL (%)</th>
+        <th>Дія</th>
+      </tr>
+    </thead>
+    <tbody id="positionsTable"></tbody>
+  </table>
+</div>
+
+<!-- Trade History -->
+<div class="section-title">Історія угод</div>
+<div class="table-wrap">
+  <table>
+    <thead>
+      <tr>
+        <th>Час</th>
+        <th>Монета</th>
+        <th>Сторона</th>
+        <th>Вхід</th>
+        <th>Вихід</th>
+        <th>Обсяг</th>
+        <th>PnL ($)</th>
+        <th>PnL %</th>
+        <th>Причина</th>
+      </tr>
+    </thead>
+    <tbody id="tradesTable"></tbody>
+  </table>
+</div>
+
+<!-- Scanner Coins Table -->
+<div class="section-title">0-комісійні монети</div>
+<div class="table-wrap">
+  <table>
+    <thead>
+      <tr>
+        <th>#</th>
+        <th>Монета</th>
+        <th>Binance</th>
+        <th>MEXC</th>
+        <th>Bid</th>
+        <th>Ask</th>
+        <th>Спред</th>
+        <th>Різниця %</th>
+        <th>Сигнал</th>
+      </tr>
+    </thead>
+    <tbody id="coinsTable"></tbody>
+  </table>
+</div>
+
+<!-- Emergency Stop Modal -->
+<div class="modal-overlay" id="stopModal">
+  <div class="modal">
+    <h3>🛑 Підтвердження</h3>
+    <p>Ви дійсно хочете вимкнути торговий алгоритм? Усі відкриті позиції буде закрито.</p>
+    <div class="modal-actions">
+      <button class="modal-btn cancel" id="modalCancel">Скасувати</button>
+      <button class="modal-btn danger" id="modalConfirm">Вимкнути</button>
+    </div>
+  </div>
+</div>
+
+<!-- Trading Coins Modal -->
+<div class="modal-overlay" id="coinsModal">
+  <div class="modal" style="max-width:500px">
+    <h3>🪙 Торгові монети</h3>
+    <p style="margin-bottom:12px">Вкажи монети для торгівлі (через кому або з нового рядка). Якщо порожньо — беруться всі 0-комісійні монети.</p>
+    <textarea id="coinsInput" rows="8" style="width:100%;background:#0B0F19;color:#F3F4F6;border:1px solid #1F2937;border-radius:8px;padding:12px;font-family:'Inter',monospace;font-size:13px;resize:vertical;outline:none" placeholder="BTC&#10;ETH&#10;SOL,DOGE"></textarea>
+    <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end">
+      <span style="flex:1;font-size:12px;color:#6B7280;align-self:center" id="coinsHint">Застосується при наступному циклі</span>
+      <button class="modal-btn cancel" id="coinsModalCancel">Скасувати</button>
+      <button class="modal-btn" style="background:#10B981;color:#fff" id="coinsModalSave">Зберегти</button>
+    </div>
+  </div>
+</div>
+
+<!-- Settings Modal -->
+<div class="modal-overlay" id="settingsModal">
+  <div class="modal" style="max-width:450px">
+    <h3>⚙ Налаштування торгівлі</h3>
+    <div style="display:flex;flex-direction:column;gap:16px;margin:16px 0">
+      <div>
+        <label style="font-size:12px;color:#9CA3AF;display:block;margin-bottom:4px">Маржа на угоду (% від балансу)</label>
+        <input type="number" id="sMargin" step="0.01" min="0.01" max="1" style="width:100%;background:#0B0F19;color:#F3F4F6;border:1px solid #1F2937;border-radius:8px;padding:10px 12px;font-family:'Inter',sans-serif;font-size:14px;outline:none">
+      </div>
+      <div>
+        <label style="font-size:12px;color:#9CA3AF;display:block;margin-bottom:4px">Плече (макс. 50 або менше, якщо монета не дозволяє)</label>
+        <input type="number" id="sLeverage" step="1" min="1" max="500" style="width:100%;background:#0B0F19;color:#F3F4F6;border:1px solid #1F2937;border-radius:8px;padding:10px 12px;font-family:'Inter',sans-serif;font-size:14px;outline:none">
+      </div>
+      <div>
+        <label style="font-size:12px;color:#9CA3AF;display:block;margin-bottom:4px">Макс. угод на день</label>
+        <input type="number" id="sMaxTrades" step="1" min="1" max="10000" style="width:100%;background:#0B0F19;color:#F3F4F6;border:1px solid #1F2937;border-radius:8px;padding:10px 12px;font-family:'Inter',sans-serif;font-size:14px;outline:none">
+      </div>
+    </div>
+    <div style="display:flex;gap:8px;justify-content:flex-end">
+      <button class="modal-btn cancel" id="settingsModalCancel">Скасувати</button>
+      <button class="modal-btn" style="background:#10B981;color:#fff" id="settingsModalSave">Зберегти</button>
+    </div>
+  </div>
+</div>
+
+<script>
+const API = '/api/live';
+
+function fmt(v, d) { return v != null ? Number(v).toFixed(d) : '-'; }
+
+let prevPositions = {};
+window._tradeHistoryCounter = 0;
+
+async function fetchData() {
+  try {
+    const r = await fetch(API);
+    const d = await r.json();
+
+    // Status
+    const dot = document.getElementById('statusDot');
+    const label = document.getElementById('statusLabel');
+    const running = d.bot_status === 'running';
+    dot.className = 'status-dot ' + (running ? 'running' : 'stopped');
+    label.textContent = running ? 'RUNNING' : 'STOPPED';
+    label.className = 'status-label ' + (running ? 'running' : 'stopped');
+
+    // Header balance
+    document.getElementById('hBalance').textContent = '$' + fmt(d.account?.equity, 2);
+    const dayPnl = d.account?.day_pnl || 0;
+    const pnlEl = document.getElementById('hDayPnL');
+    const pnlLabel = document.getElementById('hDayPnLLabel');
+    pnlEl.textContent = (dayPnl >= 0 ? '+' : '') + '$' + fmt(dayPnl, 2);
+    pnlEl.className = 'header-stat-value ' + (dayPnl >= 0 ? 'positive' : 'negative');
+    pnlLabel.textContent = dayPnl >= 0 ? 'Profit' : 'Loss';
+
+    // Trading button
+    const tBtn = document.getElementById('tradingBtn');
+    const tIcon = document.getElementById('tradingIcon');
+    const tLabel = document.getElementById('tradingLabel');
+    if (d.trading) {
+      tBtn.classList.add('active');
+      tIcon.textContent = '⏸';
+      tLabel.textContent = 'Stop Trading';
+    } else {
+      tBtn.classList.remove('active');
+      tIcon.textContent = '▶';
+      tLabel.textContent = 'Start Trading';
+    }
+
+    // Stats
+    const positions = d.positions || [];
+    const openPositions = positions.filter(p => p.status === 'open');
+    document.getElementById('sOpenCount').textContent = openPositions.length;
+    document.getElementById('sOpenChange').textContent = openPositions.length + ' open';
+
+    // Winrate
+    const totalTrades = d.total_trades || 0;
+    const wins = d.wins || 0;
+    const losses = d.losses || 0;
+    const wr = totalTrades > 0 ? (wins / totalTrades * 100) : 0;
+    document.getElementById('sWinrate').textContent = wr.toFixed(0) + '%';
+    document.getElementById('sWinrateSub').textContent = 'W ' + wins + ' / L ' + losses;
+
+    // Total PnL
+    const totalPnl = d.total_pnl || 0;
+    const tpEl = document.getElementById('sTotalPnL');
+    tpEl.textContent = (totalPnl >= 0 ? '+' : '') + '$' + fmt(totalPnl, 2);
+    tpEl.className = 'stat-card-value ' + (totalPnl >= 0 ? 'positive' : 'negative');
+    document.getElementById('sTotalPnLSub').textContent = totalTrades + ' trades';
+
+    // Coin count
+    document.getElementById('sCoinCount').textContent = d.coins?.length || 0;
+    document.getElementById('sCoinCountSub').textContent = 'zero-fee USDT';
+
+    // Trading coins label
+    const tc = d.trading_coins;
+    document.getElementById('coinsLabel').textContent = tc && tc.length ? tc.length : 'All';
+    window._lastSettings = d.settings || {};
+
+    // Active positions grid
+    renderPositionsGrid(openPositions, d.mexc_prices || {});
+
+    // Positions table
+    renderPositionsTable(positions);
+
+    // Coins table
+    renderCoinsTable(d.coins || []);
+
+    // Trade history (every 4th poll to reduce load)
+    const cnt = document.getElementById('sCoinCount').textContent;
+    if (!window._tradeHistoryCounter || window._tradeHistoryCounter++ % 4 === 0)
+      renderTradeHistory();
+  } catch (e) { console.error(e); }
+}
+
+function renderPositionsGrid(positions, prices) {
+  const grid = document.getElementById('positionsGrid');
+  if (!positions.length) {
+    grid.innerHTML = '<div class="empty-state" style="grid-column:1/-1"><div class="empty-state-icon">📭</div><div class="empty-state-text">Немає активних позицій</div></div>';
+    return;
+  }
+  grid.innerHTML = positions.map(p => {
+    const pnlClass = p.pnl >= 0 ? 'positive' : 'negative';
+    const sideClass = p.side === 'LONG' ? 'long' : 'short';
+    const pnlPercent = p.pnl_percent || 0;
+    // Progress bar — how far to exit conditions (15s stale)
+    const ageRatio = Math.min((p.age || 0) / 15, 1);
+    const progClass = pnlPercent >= 0 ? 'positive' : 'negative';
+    return `<div class="position-card">
+      <div class="position-card-header">
+        <div>
+          <div class="position-symbol">${p.symbol}</div>
+          <span class="position-side ${sideClass}">${p.side}</span>
+        </div>
+        <div class="position-pnl ${pnlClass}">
+          ${pnlPercent >= 0 ? '+' : ''}$${fmt(p.pnl, 2)}
+          <div class="position-pnl-label">${pnlPercent >= 0 ? '+' : ''}${fmt(pnlPercent, 2)}%</div>
+        </div>
+      </div>
+      <div class="position-details">
+        <div class="position-detail-item">
+          <div class="position-detail-label">Час відкриття</div>
+          <div class="position-detail-value">${p.open_time || '-'}</div>
+        </div>
+        <div class="position-detail-item">
+          <div class="position-detail-label">Вік</div>
+          <div class="position-detail-value">${p.age ? p.age.toFixed(0) + 's' : '-'}</div>
+        </div>
+        <div class="position-detail-item">
+          <div class="position-detail-label">Ціна входу</div>
+          <div class="position-detail-value">$${fmt(p.entry_price, 4)}</div>
+        </div>
+        <div class="position-detail-item">
+          <div class="position-detail-label">Поточна ціна</div>
+          <div class="position-detail-value ${pnlClass}">$${fmt(p.current_price || prices[p.symbol], 4)}</div>
+        </div>
+      </div>
+      <div class="position-progress-bar">
+        <div class="position-progress-fill ${progClass}" style="width:${ageRatio * 100}%"></div>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+function renderPositionsTable(positions) {
+  const tbody = document.getElementById('positionsTable');
+  if (!positions.length) {
+    tbody.innerHTML = '<tr><td colspan="8" class="empty-state" style="padding:40px;text-align:center;color:#9CA3AF">Немає позицій</td></tr>';
+    return;
+  }
+  tbody.innerHTML = positions.map(p => {
+    const statusClass = p.status === 'open' ? 'open' : 'closed';
+    const pnlClass = p.pnl >= 0 ? 'positive' : 'negative';
+    const closeBtn = p.status === 'open'
+      ? `<button class="close-btn" onclick="closePosition('${p.symbol}')">Close</button>`
+      : '—';
+    return `<tr>
+      <td><strong>${p.symbol}</strong></td>
+      <td><span class="open-status ${statusClass}">${p.status.toUpperCase()}</span></td>
+      <td>${p.open_time || '-'}</td>
+      <td>$${fmt(p.entry_price, 4)}</td>
+      <td>$${fmt(p.current_price || p.exit_price, 4)}</td>
+      <td class="${pnlClass}">${p.pnl >= 0 ? '+' : ''}$${fmt(p.pnl, 2)}</td>
+      <td class="${pnlClass}">${p.pnl_percent >= 0 ? '+' : ''}${fmt(p.pnl_percent, 2)}%</td>
+      <td>${closeBtn}</td>
+    </tr>`;
+  }).join('');
+}
+
+function renderCoinsTable(coins) {
+  const tbody = document.getElementById('coinsTable');
+  if (!coins.length) {
+    tbody.innerHTML = '<tr><td colspan="9" class="empty-state" style="padding:40px;text-align:center;color:#9CA3AF">Немає даних</td></tr>';
+    return;
+  }
+  const maxSpread = 0.5;
+  tbody.innerHTML = coins.map((c, i) => {
+    const devClass = Math.abs(c.deviation) >= 0.1 ? (c.deviation > 0 ? 'positive' : 'negative') : '';
+    const sp = c.spread_pct;
+    let spClass = '';
+    let spLabel = '-';
+    if (sp != null) {
+      spLabel = fmt(sp, 3) + '%';
+      if (sp > maxSpread) { spClass = 'negative'; spLabel += ' ⚠'; }
+      else if (sp > 0.1) { spClass = ''; }
+      else { spClass = 'positive'; }
+    }
+    const bid = c.bid, ask = c.ask;
+    let signal = '';
+    if (c.in_position) {
+      signal = '<span class="open-status open">OPEN</span>';
+    } else if (sp != null && sp > maxSpread) {
+      signal = '<span style="color:#F59E0B;font-size:11px;font-weight:600">⚠ Широкий</span>';
+    } else if (c.deviation >= 0.1) {
+      signal = '📈 LONG';
+    } else if (c.deviation <= -0.1) {
+      signal = '📉 SHORT';
+    }
+    return `<tr class="clickable" onclick="openChart('${c.symbol}')">
+      <td>${i + 1}</td>
+      <td><strong>${c.symbol}</strong></td>
+      <td>$${fmt(c.binance, 4)}</td>
+      <td>$${fmt(c.mexc, 4)}</td>
+      <td>$${fmt(bid, 6)}</td>
+      <td>$${fmt(ask, 6)}</td>
+      <td class="${spClass}">${spLabel}</td>
+      <td class="${devClass}">${c.deviation >= 0 ? '+' : ''}${fmt(c.deviation, 3)}%</td>
+      <td>${signal}</td>
+    </tr>`;
+  }).join('');
+}
+
+async function renderTradeHistory() {
+  try {
+    const r = await fetch('/api/trade_history?limit=50');
+    const trades = await r.json();
+    const tbody = document.getElementById('tradesTable');
+    if (!trades.length) {
+      tbody.innerHTML = '<tr><td colspan="9" class="empty-state" style="padding:40px;text-align:center;color:#9CA3AF">Немає закритих угод</td></tr>';
+      return;
+    }
+    tbody.innerHTML = trades.map(t => {
+      const pnlClass = t.pnl >= 0 ? 'positive' : 'negative';
+      const sideClass = t.side === 'LONG' ? 'long' : 'short';
+      return `<tr>
+        <td>${t.closed_at || '-'}</td>
+        <td><strong>${t.symbol}</strong></td>
+        <td><span class="position-side ${sideClass}" style="font-size:10px">${t.side}</span></td>
+        <td>$${fmt(t.entry_price, 4)}</td>
+        <td>$${fmt(t.exit_price, 4)}</td>
+        <td>${fmt(t.volume, 2)}</td>
+        <td class="${pnlClass}">${t.pnl >= 0 ? '+' : ''}$${fmt(t.pnl, 2)}</td>
+        <td class="${pnlClass}">${t.pnl_percent >= 0 ? '+' : ''}${fmt(t.pnl_percent, 2)}%</td>
+        <td style="font-size:12px;color:#9CA3AF">${t.reason || '-'}</td>
+      </tr>`;
+    }).join('');
+  } catch (e) { console.error(e); }
+}
+
+// Trading start/stop
+document.getElementById('tradingBtn').addEventListener('click', async () => {
+  const wasActive = document.getElementById('tradingBtn').classList.contains('active');
+  const endpoint = wasActive ? '/api/trading/stop' : '/api/trading/start';
+  try {
+    const r = await fetch(endpoint, { method: 'POST' });
+    const d = await r.json();
+    if (d.success) fetchData();
+  } catch (e) { console.error(e); }
+});
+
+// Emergency stop
+document.getElementById('emergencyBtn').addEventListener('click', () => {
+  document.getElementById('stopModal').classList.add('active');
+});
+document.getElementById('modalCancel').addEventListener('click', () => {
+  document.getElementById('stopModal').classList.remove('active');
+});
+document.getElementById('modalConfirm').addEventListener('click', async () => {
+  document.getElementById('stopModal').classList.remove('active');
+  try {
+    await fetch('/api/trading/stop', { method: 'POST' });
+    const r = await fetch('/api/emergency_stop', { method: 'POST' });
+    const d = await r.json();
+    fetchData();
+    alert(d.message || 'Алгоритм зупинено');
+  } catch (e) { alert('Помилка: ' + e); }
+});
+
+// Trading coins management
+document.getElementById('coinsBtn').addEventListener('click', () => {
+  fetch('/api/trading_coins').then(r => r.json()).then(d => {
+    document.getElementById('coinsInput').value = (d.coins || []).join('\n');
+    document.getElementById('coinsModal').classList.add('active');
+  });
+});
+document.getElementById('coinsModalCancel').addEventListener('click', () => {
+  document.getElementById('coinsModal').classList.remove('active');
+});
+document.getElementById('coinsModalSave').addEventListener('click', async () => {
+  const raw = document.getElementById('coinsInput').value;
+  const coins = raw.split(/[\n,]+/).map(s => s.trim().toUpperCase()).filter(Boolean);
+  try {
+    const r = await fetch('/api/trading_coins', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ coins }),
+    });
+    const d = await r.json();
+    if (d.success) {
+      document.getElementById('coinsModal').classList.remove('active');
+      document.getElementById('coinsLabel').textContent = d.coins.length ? d.coins.length : 'All';
+      fetchData();
+    }
+  } catch (e) { console.error(e); }
+});
+document.getElementById('coinsModal').addEventListener('click', function(e) { if (e.target === this) this.classList.remove('active'); });
+
+// Settings management
+document.getElementById('settingsBtn').addEventListener('click', () => {
+  const s = window._lastSettings || {};
+  document.getElementById('sMargin').value = s.margin_fraction ?? 0.25;
+  document.getElementById('sLeverage').value = s.target_leverage ?? 50;
+  document.getElementById('sMaxTrades').value = s.max_trades_per_day ?? 100;
+  document.getElementById('settingsModal').classList.add('active');
+});
+document.getElementById('settingsModalCancel').addEventListener('click', () => {
+  document.getElementById('settingsModal').classList.remove('active');
+});
+document.getElementById('settingsModalSave').addEventListener('click', async () => {
+  const body = {
+    margin_fraction: parseFloat(document.getElementById('sMargin').value) || 0.25,
+    target_leverage: parseInt(document.getElementById('sLeverage').value) || 50,
+    max_trades_per_day: parseInt(document.getElementById('sMaxTrades').value) || 100,
+  };
+  try {
+    const r = await fetch('/api/settings', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(body),
+    });
+    const d = await r.json();
+    if (d.success) {
+      document.getElementById('settingsModal').classList.remove('active');
+      window._lastSettings = d.settings;
+    }
+  } catch (e) { console.error(e); }
+});
+document.getElementById('settingsModal').addEventListener('click', function(e) { if (e.target === this) this.classList.remove('active'); });
+
+// Close position
+async function closePosition(symbol) {
+  if (!confirm(`Закрити позицію ${symbol}?`)) return;
+  try {
+    const r = await fetch('/api/close_position', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ symbol }),
+    });
+    const d = await r.json();
+    if (d.success) fetchData();
+    else alert(d.error || 'Помилка');
+  } catch (e) { alert('Помилка: ' + e); }
+}
+
+</script>
+
+<!-- Chart Modal -->
+<div class="chart-modal" id="chartModal">
+  <div class="chart-modal-content">
+    <div class="chart-modal-header">
+      <div class="chart-modal-title" id="chartTitle">BTC/USDT</div>
+      <button class="chart-modal-close" id="chartClose">&times;</button>
+    </div>
+    <div class="chart-wrap"><canvas id="priceChart"></canvas></div>
+    <div class="chart-stats">
+      <div class="stat-card"><div class="stat-card-label">Збіжності/год</div><div class="stat-card-value" id="csConvergences">-</div></div>
+      <div class="stat-card"><div class="stat-card-label">Середній інтервал</div><div class="stat-card-value" id="csAvgInterval">-</div></div>
+      <div class="stat-card"><div class="stat-card-label">Макс. розходження</div><div class="stat-card-value" id="csMaxDev">-</div></div>
+      <div class="stat-card"><div class="stat-card-label">Поточне відхилення</div><div class="stat-card-value" id="csCurrentDev">-</div></div>
+    </div>
+  </div>
+</div>
+
+<script>
+let chartInstance = null;
+
+function openChart(symbol) {
+  document.getElementById('chartModal').classList.add('active');
+  document.getElementById('chartTitle').textContent = symbol + '/USDT';
+  document.getElementById('csConvergences').textContent = '...';
+  document.getElementById('csAvgInterval').textContent = '...';
+  document.getElementById('csMaxDev').textContent = '...';
+  document.getElementById('csCurrentDev').textContent = '...';
+  fetchChartData(symbol);
+}
+
+function closeChart() {
+  document.getElementById('chartModal').classList.remove('active');
+  if (chartInstance) { chartInstance.destroy(); chartInstance = null; }
+}
+
+async function fetchChartData(symbol) {
+  try {
+    const r = await fetch('/api/coin_history/' + symbol);
+    const d = await r.json();
+    if (!d.history || !d.history.length) return;
+
+    const labels = d.history.map(h => new Date(h.ts * 1000));
+    const binanceData = d.history.map(h => h.binance);
+    const mexcData = d.history.map(h => h.mexc);
+
+    if (chartInstance) chartInstance.destroy();
+
+    const ctx = document.getElementById('priceChart').getContext('2d');
+    chartInstance = new Chart(ctx, {
+      type: 'line',
+      data: {
+        labels: labels,
+        datasets: [
+          { label: 'Binance', data: binanceData, borderColor: '#10B981', backgroundColor: 'rgba(16,185,129,0.05)', borderWidth: 1.5, pointRadius: 0, tension: 0.1 },
+          { label: 'MEXC', data: mexcData, borderColor: '#3B82F6', backgroundColor: 'rgba(59,130,246,0.05)', borderWidth: 1.5, pointRadius: 0, tension: 0.1 },
+        ]
+      },
+      options: {
+        responsive: true, maintainAspectRatio: false,
+        interaction: { intersect: false, mode: 'nearest', axis: 'x' },
+        plugins: {
+          legend: { labels: { color: '#9CA3AF', font: { family: 'Inter' } } },
+          tooltip: {
+            backgroundColor: '#1F2937', titleColor: '#F3F4F6', bodyColor: '#F3F4F6',
+            borderColor: '#374151', borderWidth: 1, cornerRadius: 8, padding: 12,
+            callbacks: { label: function(ctx) { return ctx.dataset.label + ': $' + ctx.parsed.y.toFixed(4); } }
+          }
+        },
+        scales: {
+          x: {
+            type: 'time', time: { unit: 'minute', displayFormats: { minute: 'HH:mm' } },
+            ticks: { color: '#9CA3AF', maxTicksLimit: 12, font: { family: 'Inter', size: 11 } },
+            grid: { color: 'rgba(255,255,255,0.05)' }
+          },
+          y: {
+            ticks: { color: '#9CA3AF', font: { family: 'Inter', size: 11 }, callback: function(v) { return '$' + v.toFixed(2); } },
+            grid: { color: 'rgba(255,255,255,0.05)' }
+          }
+        }
+      }
+    });
+
+    const s = d.stats || {};
+    document.getElementById('csConvergences').textContent = s.convergences ?? '-';
+    document.getElementById('csAvgInterval').textContent = s.avg_interval ? s.avg_interval + 's' : '-';
+    const maxDev = s.max_deviation || 0;
+    const maxDevEl = document.getElementById('csMaxDev');
+    maxDevEl.textContent = maxDev ? maxDev.toFixed(3) + '%' : '-';
+    maxDevEl.className = 'stat-card-value ' + (Math.abs(maxDev) > 0.1 ? 'negative' : 'positive');
+    const curDev = s.current_deviation || 0;
+    const curDevEl = document.getElementById('csCurrentDev');
+    curDevEl.textContent = (curDev >= 0 ? '+' : '') + (curDev ? curDev.toFixed(3) + '%' : '-');
+    curDevEl.className = 'stat-card-value ' + (Math.abs(curDev) > 0.1 ? 'negative' : 'positive');
+  } catch (e) { console.error(e); }
+}
+
+document.getElementById('chartClose').addEventListener('click', closeChart);
+document.getElementById('chartModal').addEventListener('click', function(e) { if (e.target === this) closeChart(); });
+document.addEventListener('keydown', function(e) { if (e.key === 'Escape') closeChart(); });
+
+fetchData();
+setInterval(fetchData, 2000);
+</script>
+
+</body>
+</html>
