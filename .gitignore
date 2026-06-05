@@ -1,0 +1,17 @@
+# created by virtualenv automatically
+/*.exe
+/*.ps1
+/*.bat
+/Lib/
+/Scripts/
+/Include/
+/pyvenv.cfg
+/CACHEDIR.TAG
+.idea/
+
+# env with secrets
+.env
+
+# python cache
+__pycache__/
+*.pyc

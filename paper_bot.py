@@ -1,0 +1,169 @@
+import os
+import time
+import requests
+from datetime import datetime
+from dotenv import load_dotenv
+
+from coins import COINS, binance_symbol, mexc_symbol
+from mexc_client import get_ticker as mexc_get_ticker, load_contract_sizes
+from paper_trading import PaperAccount, MARGIN_PER_TRADE, LEVERAGE, INITIAL_BALANCE
+
+load_dotenv()
+
+BINANCE_API = "https://fapi.binance.com"
+DEV_THRESHOLD = 0.001
+POLL_INTERVAL = 1.5
+CLOSE_THRESHOLD = 0.0002
+
+account = PaperAccount()
+_prev_prices: dict[str, dict] = {}
+
+
+def fetch_binance_prices() -> dict:
+    symbols = [binance_symbol(c) for c in COINS]
+    joined = ",".join(symbols)
+    r = requests.get(f"{BINANCE_API}/fapi/v1/ticker/price",
+                     params={"symbols": f"[{joined}]"})
+    r.raise_for_status()
+    return {item["symbol"]: float(item["price"]) for item in r.json()}
+
+
+def fetch_mexc_prices() -> dict:
+    result = {}
+    for coin in COINS:
+        try:
+            ticker = mexc_get_ticker(mexc_symbol(coin))
+            result[coin] = float(ticker["data"]["lastPrice"])
+        except Exception:
+            pass
+    return result
+
+
+def render_dashboard(mexc_prices: dict, binance_prices: dict):
+    os.system("cls" if os.name == "nt" else "clear")
+
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    print(f"{'='*70}")
+    print(f"  PAPER TRADING DASHBOARD  |  {now}")
+    print(f"{'='*70}")
+    print(f"  Balance: ${account.balance:<8.2f}  |  "
+          f"Equity: ${account.equity:<8.2f}  |  "
+          f"Margin used: ${account.margin_used:<5.2f}  |  "
+          f"Available: ${account.available_margin:<5.2f}")
+    print(f"  Trades: {account.total_trades}  |  "
+          f"Wins: {account.wins}  |  "
+          f"Losses: {account.losses}  |  "
+          f"Winrate: {(account.wins/account.total_trades*100) if account.total_trades else 0:.1f}%")
+    print(f"  Config: ${MARGIN_PER_TRADE} margin | {LEVERAGE}x leverage | "
+          f"{DEV_THRESHOLD*100}% threshold")
+    print(f"{'='*70}")
+    print(f"  {'Symbol':<8} {'Binance':<12} {'MEXC':<12} {'Dev%':<8} {'Pos':<8}")
+    print(f"  {'-'*48}")
+
+    for coin in COINS:
+        b = binance_prices.get(binance_symbol(coin))
+        m = mexc_prices.get(coin)
+        if not b or not m:
+            continue
+        dev = (b - m) / m * 100
+        pos = ""
+        if coin in account.open_positions:
+            p = account.open_positions[coin]
+            pos = f"{p.side} {p.margin}$"
+        print(f"  {coin:<8} {b:<12.4f} {m:<12.4f} {dev:<+8.4f} {pos:<8}")
+
+    print(f"{'='*70}")
+
+    if account.open_positions:
+        print(f"  OPEN POSITIONS:")
+        now = time.time()
+        for sym, pos in account.open_positions.items():
+            cur = mexc_prices.get(sym, 0)
+            if pos.side == "LONG":
+                upnl = pos.margin * pos.leverage * (cur - pos.entry_price) / pos.entry_price
+            else:
+                upnl = pos.margin * pos.leverage * (pos.entry_price - cur) / pos.entry_price
+            change = (cur - pos.entry_price) / pos.entry_price * 100
+            age = now - pos.open_time
+            stale_tag = f" STALE{age:.0f}s" if age > 10 else ""
+            print(f"    {sym:<8} {pos.side:<6} entry={pos.entry_price:<10.4f} "
+                  f"cur={cur:<10.4f} change={change:<+6.2f}% P&L={upnl:<+7.2f}${stale_tag}")
+
+    if account.trade_history:
+        print(f"{'='*70}")
+        print(f"  LAST TRADES:")
+        print(f"  {'Symbol':<8} {'Side':<6} {'Entry':<12} {'Exit':<12} {'P&L':<10} {'Reason':<15}")
+        print(f"  {'-'*63}")
+        for t in account.trade_history[-10:]:
+            et = datetime.fromtimestamp(t.close_time).strftime("%H:%M") if t.close_time else ""
+            print(f"  {t.symbol:<8} {t.side:<6} {t.entry_price:<12.4f} "
+                  f"{t.exit_price or 0:<12.4f} {t.pnl:<+9.2f}$ {t.reason:<15}")
+
+
+def check_and_close_positions(mexc_prices: dict, binance_prices: dict):
+    for coin in list(account.open_positions.keys()):
+        b = binance_prices.get(binance_symbol(coin))
+        m = mexc_prices.get(coin)
+        if not b or not m:
+            continue
+        dev = abs((b - m) / m)
+        if dev < CLOSE_THRESHOLD:
+            account.close_position(coin, m, "convergence")
+
+
+def check_and_open_positions(mexc_prices: dict, binance_prices: dict):
+    for coin in COINS:
+        b = binance_prices.get(binance_symbol(coin))
+        m = mexc_prices.get(coin)
+        if not b or not m:
+            continue
+        if coin in account.open_positions:
+            continue
+        if account.available_margin < MARGIN_PER_TRADE:
+            continue
+
+        deviation = (b - m) / m
+        if deviation >= DEV_THRESHOLD:
+            account.open_long(coin, m)
+        elif deviation <= -DEV_THRESHOLD:
+            account.open_short(coin, m)
+
+
+def run():
+    print(f"{'='*70}")
+    print(f"  PAPER TRADING BOT")
+    print(f"  Starting balance: ${INITIAL_BALANCE}")
+    print(f"  Margin per trade: ${MARGIN_PER_TRADE}")
+    print(f"  Leverage: {LEVERAGE}x")
+    print(f"  Threshold: {DEV_THRESHOLD*100}%")
+    print(f"  Close threshold: {CLOSE_THRESHOLD*100}%")
+    print(f"  Coins: {len(COINS)}")
+    print(f"{'='*70}")
+    print("  Starting in 3 seconds...")
+    time.sleep(3)
+
+    while True:
+        try:
+            binance_prices = fetch_binance_prices()
+            mexc_prices = fetch_mexc_prices()
+
+            account.update_prices(mexc_prices)
+            account.close_stale_positions(mexc_prices)
+            check_and_close_positions(mexc_prices, binance_prices)
+            check_and_open_positions(mexc_prices, binance_prices)
+
+            render_dashboard(mexc_prices, binance_prices)
+            time.sleep(POLL_INTERVAL)
+
+        except KeyboardInterrupt:
+            print("\n[STOP] Bot stopped")
+            account.save()
+            break
+        except Exception as e:
+            print(f"[ERROR] {e}")
+            time.sleep(POLL_INTERVAL)
+
+
+if __name__ == "__main__":
+    run()
