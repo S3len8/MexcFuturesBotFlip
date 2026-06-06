@@ -1,24 +1,10 @@
 {
-  "balance": 993.3333333333334,
-  "margin_used": 0.0,
-  "total_trades": 140,
-  "wins": 82,
+  "balance": 993.598163841808,
+  "margin_used": 5.0,
+  "total_trades": 141,
+  "wins": 83,
   "losses": 58,
   "trades": [
-    {
-      "symbol": "BCH",
-      "side": "SHORT",
-      "entry_price": 242.06,
-      "margin": 5.0,
-      "leverage": 50,
-      "volume": 1.0328017846814839,
-      "open_time": 1780612909.380574,
-      "close_time": 1780612925.9308543,
-      "exit_price": 242.25,
-      "pnl": -0.1962323390894796,
-      "pnl_percent": -0.07849293563579184,
-      "reason": "stale 16s"
-    },
     {
       "symbol": "BCH",
       "side": "SHORT",
@@ -1404,6 +1390,20 @@
       "pnl": 0.0,
       "pnl_percent": 0.0,
       "reason": "stale 16s"
+    },
+    {
+      "symbol": "DOT",
+      "side": "SHORT",
+      "entry_price": 0.944,
+      "margin": 5.0,
+      "leverage": 50,
+      "volume": 264.8305084745763,
+      "open_time": 1780748982.469985,
+      "close_time": 1780748995.1148534,
+      "exit_price": 0.943,
+      "pnl": 0.26483050847457656,
+      "pnl_percent": 0.10593220338983061,
+      "reason": "convergence"
     }
   ]
 }

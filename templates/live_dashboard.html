@@ -446,11 +446,14 @@ td.open-status.closed { background: rgba(156,163,175,0.15); color: #9CA3AF; }
   <table>
     <thead>
       <tr>
-        <th>Час</th>
+        <th>Час відкриття</th>
+        <th>Час закриття</th>
         <th>Монета</th>
         <th>Сторона</th>
-        <th>Вхід</th>
-        <th>Вихід</th>
+        <th>Вхід MEXC</th>
+        <th>Вихід MEXC</th>
+        <th>Вхід Binance</th>
+        <th>Вихід Binance</th>
         <th>Обсяг</th>
         <th>PnL ($)</th>
         <th>PnL %</th>
@@ -746,18 +749,21 @@ async function renderTradeHistory() {
     const trades = await r.json();
     const tbody = document.getElementById('tradesTable');
     if (!trades.length) {
-      tbody.innerHTML = '<tr><td colspan="9" class="empty-state" style="padding:40px;text-align:center;color:#9CA3AF">Немає закритих угод</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="11" class="empty-state" style="padding:40px;text-align:center;color:#9CA3AF">Немає закритих угод</td></tr>';
       return;
     }
     tbody.innerHTML = trades.map(t => {
       const pnlClass = t.pnl >= 0 ? 'positive' : 'negative';
       const sideClass = t.side === 'LONG' ? 'long' : 'short';
       return `<tr>
-        <td>${t.closed_at || '-'}</td>
+        <td style="font-size:11px">${t.opened_at || '-'}</td>
+        <td style="font-size:11px">${t.closed_at || '-'}</td>
         <td><strong>${t.symbol}</strong></td>
         <td><span class="position-side ${sideClass}" style="font-size:10px">${t.side}</span></td>
         <td>$${fmt(t.entry_price, 4)}</td>
         <td>$${fmt(t.exit_price, 4)}</td>
+        <td style="font-size:12px">$${fmt(t.entry_binance_price, 4)}</td>
+        <td style="font-size:12px">$${fmt(t.exit_binance_price, 4)}</td>
         <td>${fmt(t.volume, 2)}</td>
         <td class="${pnlClass}">${t.pnl >= 0 ? '+' : ''}$${fmt(t.pnl, 2)}</td>
         <td class="${pnlClass}">${t.pnl_percent >= 0 ? '+' : ''}${fmt(t.pnl_percent, 2)}%</td>

@@ -58,9 +58,17 @@ def init_db():
             pnl_percent DOUBLE PRECISION,
             reason VARCHAR(50),
             opened_at TIMESTAMP,
-            closed_at TIMESTAMP DEFAULT NOW()
+            closed_at TIMESTAMP DEFAULT NOW(),
+            entry_binance_price DOUBLE PRECISION DEFAULT NULL,
+            exit_binance_price DOUBLE PRECISION DEFAULT NULL
         )
     """)
+    # Додаємо нові колонки для старих БД (не ламає, якщо вже є)
+    for col in ("entry_binance_price", "exit_binance_price"):
+        try:
+            cur.execute(f"ALTER TABLE closed_trades ADD COLUMN IF NOT EXISTS {col} DOUBLE PRECISION DEFAULT NULL")
+        except Exception:
+            pass
     cur.close()
     global _conn
     _conn = conn
@@ -69,18 +77,21 @@ def init_db():
 
 def save_trade(symbol: str, side: str, entry_price: float, exit_price: float,
                volume: float, pnl: float, pnl_percent: float,
-               reason: str, opened_at: float):
+               reason: str, opened_at: float,
+               entry_binance_price: float = None, exit_binance_price: float = None):
     try:
         conn = _get_conn()
         cur = conn.cursor()
         cur.execute("""
             INSERT INTO closed_trades
-                (symbol, side, entry_price, exit_price, volume, pnl, pnl_percent, reason, opened_at)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                (symbol, side, entry_price, exit_price, volume, pnl, pnl_percent, reason, opened_at,
+                 entry_binance_price, exit_binance_price)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         """, (
             symbol, side, entry_price, exit_price, volume,
             round(pnl, 2), round(pnl_percent, 2),
             reason, datetime.fromtimestamp(opened_at) if opened_at else None,
+            entry_binance_price, exit_binance_price,
         ))
         cur.close()
     except Exception as e:
@@ -93,7 +104,8 @@ def get_trade_history(limit: int = 100) -> list[dict]:
         cur = conn.cursor()
         cur.execute("""
             SELECT id, symbol, side, entry_price, exit_price, volume,
-                   pnl, pnl_percent, reason, opened_at, closed_at
+                   pnl, pnl_percent, reason, opened_at, closed_at,
+                   entry_binance_price, exit_binance_price
             FROM closed_trades
             ORDER BY closed_at DESC
             LIMIT %s
@@ -113,6 +125,8 @@ def get_trade_history(limit: int = 100) -> list[dict]:
                 "reason": r[8],
                 "opened_at": r[9].strftime("%H:%M:%S") if r[9] else "",
                 "closed_at": r[10].strftime("%Y-%m-%d %H:%M:%S") if r[10] else "",
+                "entry_binance_price": r[11],
+                "exit_binance_price": r[12],
             }
             for r in rows
         ]

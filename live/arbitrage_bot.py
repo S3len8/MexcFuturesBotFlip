@@ -25,6 +25,11 @@ def is_crypto(name: str) -> bool:
     return True
 
 
+SYMBOL_MAP = {"TONCOIN": "TON"}
+
+def _canonical(name: str) -> str:
+    return SYMBOL_MAP.get(name, name)
+
 def load_coins():
     raw = get_zero_fee_symbols()
     all_coins = sorted([s.replace("_USDT", "") for s in raw], key=lambda x: x)
@@ -63,12 +68,12 @@ def render(mexc: dict, binance: dict, coins: list[str]):
     print(f"  {'-'*48}")
 
     for coin in coins:
-        b = binance.get(f"{coin}USDT")
+        b = binance.get(f"{_canonical(coin)}USDT")
         m = mexc.get(coin)
         if not b or not m:
             continue
         dev = (b - m) / m * 100
-        print(f"  {coin:<10} {b:<14.4f} {m:<14.4f} {dev:<+10.4f}")
+        print(f"  {_canonical(coin):<10} {b:<14.4f} {m:<14.4f} {dev:<+10.4f}")
 
     print(f"{'='*70}")
     print(f"  Торгівля через веб-дашборд: http://localhost:5000")

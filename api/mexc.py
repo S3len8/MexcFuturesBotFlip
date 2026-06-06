@@ -1,8 +1,9 @@
 import os
-import json
 import time
+import json
 import hashlib
-import requests
+import http.client
+from urllib.parse import urlencode
 from dotenv import load_dotenv
 from pathlib import Path
 
@@ -11,99 +12,136 @@ load_dotenv(Path(__file__).parent.parent / ".env")
 MEXC_AUTH_TOKEN = os.getenv("MEXC_AUTH_TOKEN")
 MEXC_API_KEY = os.getenv("MEXC_API_KEY")
 MEXC_SECRET_KEY = os.getenv("MEXC_SECRET_KEY")
-MEXC_UID = os.getenv("MEXC_UID")
 MEXC_DEMO = os.getenv("MEXC_DEMO", "false").lower() == "true"
 
-BASE_URL = "https://futures.testnet.mexc.com/api/v1" if MEXC_DEMO else "https://futures.mexc.com/api/v1"
+MEXC_BROWSER_COOKIES = os.getenv("MEXC_BROWSER_COOKIES", "")
+if not MEXC_BROWSER_COOKIES:
+    cookie_file = Path(__file__).parent.parent / "cookies.txt"
+    if cookie_file.exists():
+        MEXC_BROWSER_COOKIES = cookie_file.read_text(encoding="utf-8").strip()
 
-_session = requests.Session()
-_session.headers.update({
-    "accept": "*/*",
-    "accept-language": "en-US,en;q=0.9,ru;q=0.8",
-    "content-type": "application/json",
-    "origin": "https://www.mexc.com",
-    "referer": "https://www.mexc.com/",
-    "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-})
-# Таймаути — щоб жоден запит не блокував цикл
-for adapter in (_session.adapters.get("https://"), _session.adapters.get("http://")):
-    if adapter:
-        adapter.max_retries = 0
-        adapter.pool_connections = 20
-        adapter.pool_maxsize = 40
+_PUBLIC_HOST = "futures.testnet.mexc.com" if MEXC_DEMO else "futures.mexc.com"
+_PRIVATE_HOST = "futures.testnet.mexc.com" if MEXC_DEMO else "www.mexc.com"
+_PRIVATE_PREFIX = "" if MEXC_DEMO else "/api/platform/futures"
 
-if MEXC_UID:
-    _session.cookies.set("MEXC-UID", MEXC_UID)
-
-# Auth config — not added to session; added per-request for private endpoints
-if MEXC_AUTH_TOKEN:
-    # Також ставимо кукі uid=WEB... (як у браузері F12 → Application → Cookies → uid)
-    _session.cookies.set("uid", MEXC_AUTH_TOKEN)
-    _AUTH_SECRET = MEXC_AUTH_TOKEN
-    _AUTH_KEY = MEXC_AUTH_TOKEN
-    _AUTH_MODE = "web_token"
-elif MEXC_API_KEY and MEXC_SECRET_KEY:
-    _AUTH_SECRET = MEXC_SECRET_KEY
-    _AUTH_KEY = MEXC_API_KEY
-    _AUTH_MODE = "api_key"
-else:
-    _AUTH_SECRET = ""
-    _AUTH_KEY = ""
-    _AUTH_MODE = "none"
-
+_has_api_keys = bool(MEXC_API_KEY and MEXC_SECRET_KEY)
+_has_web_auth = bool(MEXC_AUTH_TOKEN and MEXC_BROWSER_COOKIES)
 _contract_sizes = {}
 
-
-def _sign(body: dict) -> tuple[str, str]:
-    ts = str(int(time.time() * 1000))
-    g = hashlib.md5((_AUTH_SECRET + ts).encode()).hexdigest()[7:]
-    s = json.dumps(body, separators=(",", ":"))
-    sign = hashlib.md5((ts + s + g).encode()).hexdigest()
-    return ts, sign
-
-
-def _private_headers() -> dict:
-    h = {"x-mxc-nonce": str(int(time.time() * 1000))}
-    if _AUTH_MODE == "web_token":
-        h["authorization"] = _AUTH_KEY
-    elif _AUTH_MODE == "api_key":
-        h["x-mxc-key"] = _AUTH_KEY
-    return h
+_BASE_HEADERS = {
+    "accept": "*/*",
+    "content-type": "application/json",
+    "origin": "https://www.mexc.com",
+    "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+}
 
 
-def _get(path: str, params: dict = None, timeout: int = 10):
-    headers = _private_headers() if path.startswith("/private") else {}
-    r = _session.get(f"{BASE_URL}{path}", params=params, headers=headers or None, timeout=timeout)
-    if r.status_code == 401:
-        raise Exception("Термін дії токена минув. Онови MEXC_AUTH_TOKEN або API ключі")
-    r.raise_for_status()
-    return r.json()
+def _sign_md5(secret: str, data: dict, ts: str) -> str:
+    s = json.dumps(data, separators=(",", ":"))
+    g = hashlib.md5((secret + ts).encode()).hexdigest()[7:]
+    return hashlib.md5((ts + s + g).encode()).hexdigest()
 
 
-def _post(path: str, data: dict = None, timeout: int = 10):
+def _public_get(path: str, params: dict = None, timeout: int = 10):
+    """GET до публічного API (futures.mexc.com) — без авторизації."""
+    qs = f"?{urlencode(params)}" if params else ""
+    conn = http.client.HTTPSConnection(_PUBLIC_HOST, timeout=timeout)
+    conn.request("GET", f"/api/v1{path}{qs}", headers=dict(_BASE_HEADERS))
+    resp = conn.getresponse()
+    raw = resp.read().decode()
+    conn.close()
+    if resp.status != 200:
+        raise Exception(f"HTTP {resp.status}: {raw[:200]}")
+    return json.loads(raw) if raw else {}
+
+
+def _private_get(path: str, params: dict = None, timeout: int = 10):
+    """GET до приватного API (www.mexc.com) — з WEB токеном + куками."""
+    qs = f"?{urlencode(params)}" if params else ""
+    headers = dict(_BASE_HEADERS)
+    headers["authorization"] = MEXC_AUTH_TOKEN or ""
+    headers["referer"] = "https://www.mexc.com/ru-RU/futures/BTC_USDT?type=linear_swap"
+    headers["accept-language"] = "ru-RU,ru;q=0.9"
+    if MEXC_BROWSER_COOKIES:
+        headers["cookie"] = MEXC_BROWSER_COOKIES
+    conn = http.client.HTTPSConnection(_PRIVATE_HOST, timeout=timeout)
+    conn.request("GET", f"{_PRIVATE_PREFIX}/api/v1{path}{qs}", headers=headers)
+    resp = conn.getresponse()
+    raw = resp.read().decode()
+    conn.close()
+    if resp.status == 401:
+        raise Exception("Термін дії токена минув. Онови MEXC_AUTH_TOKEN в .env")
+    if resp.status != 200:
+        raise Exception(f"HTTP {resp.status}: {raw[:200]}")
+    return json.loads(raw) if raw else {}
+
+
+def _private_post(path: str, data: dict = None, timeout: int = 10):
+    """POST до приватного API (www.mexc.com) — з WEB токеном + куками + підписом."""
     data = data or {}
-    ts, sign = _sign(data)
-    headers = _private_headers()
-    headers.update({"x-mxc-nonce": ts, "x-mxc-sign": sign})
-    r = _session.post(f"{BASE_URL}{path}", json=data, headers=headers, timeout=timeout)
-    if r.status_code == 401:
-        raise Exception("Термін дії токена минув. Онови MEXC_AUTH_TOKEN або API ключі")
+    ts = str(int(time.time() * 1000))
+    body = json.dumps(data, separators=(",", ":"))
+    sign = _sign_md5(MEXC_AUTH_TOKEN or "", data, ts)
+
+    headers = dict(_BASE_HEADERS)
+    headers["authorization"] = MEXC_AUTH_TOKEN or ""
+    headers["referer"] = "https://www.mexc.com/ru-RU/futures/BTC_USDT?type=linear_swap"
+    headers["accept-language"] = "ru-RU,ru;q=0.9"
+    headers["x-mxc-nonce"] = ts
+    headers["x-mxc-sign"] = sign
+    headers["content-length"] = str(len(body.encode()))
+    if MEXC_BROWSER_COOKIES:
+        headers["cookie"] = MEXC_BROWSER_COOKIES
+
+    conn = http.client.HTTPSConnection(_PRIVATE_HOST, timeout=timeout)
+    conn.request("POST", f"{_PRIVATE_PREFIX}/api/v1{path}", body=body, headers=headers)
+    resp = conn.getresponse()
+    raw = resp.read().decode()
+    conn.close()
+    if resp.status == 401:
+        raise Exception("Термін дії токена минув. Онови MEXC_AUTH_TOKEN в .env")
+    if resp.status != 200:
+        raise Exception(f"HTTP {resp.status}: {raw[:200]}")
+    return json.loads(raw) if raw else {}
+
+
+def _api_post_legacy(path: str, data: dict = None, timeout: int = 10):
+    """POST через API ключі (futures.mexc.com) — fallback."""
+    import requests
+    data = data or {}
+    ts = str(int(time.time() * 1000))
+    sign = _sign_md5(MEXC_SECRET_KEY or "", data, ts)
+    h = {"x-mxc-nonce": ts, "x-mxc-key": MEXC_API_KEY, "x-mxc-sign": sign}
+    r = requests.post(f"https://{_PUBLIC_HOST}/api/v1{path}", json=data, headers={
+        "accept": "*/*", "content-type": "application/json",
+        "origin": "https://www.mexc.com",
+        "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        **h,
+    }, timeout=timeout)
+    if not r.ok:
+        print(f"[API_POST ERR] {path} -> {r.status_code} {r.text[:300]}")
     r.raise_for_status()
     return r.json()
+
+
+# ── Публічні функції ──────────────────────────────────────────────
 
 
 def is_auth_configured() -> bool:
-    return _AUTH_MODE != "none"
+    return bool(MEXC_AUTH_TOKEN)
+
+
+def has_api_keys() -> bool:
+    return _has_api_keys
 
 
 def get_ticker(symbol: str):
-    return _get("/contract/ticker", {"symbol": symbol})
+    return _public_get("/contract/ticker", {"symbol": symbol})
 
 
 def get_all_tickers() -> dict[str, float]:
-    raw = _get("/contract/ticker")
+    raw = _public_get("/contract/ticker")
     result = {}
-    # MEXC повертає data як список об'єктів або як dict
     items = raw.get("data")
     if isinstance(items, dict):
         items = [items]
@@ -120,16 +158,16 @@ def get_all_tickers() -> dict[str, float]:
 
 def get_contract_info(symbol: str = None):
     params = {"symbol": symbol} if symbol else {}
-    return _get("/contract/detail", params)
+    return _public_get("/contract/detail", params)
 
 
 def get_account_asset(currency: str = "USDT"):
-    return _get(f"/private/account/asset/{currency}")
+    return _private_get(f"/private/account/asset/{currency}")
 
 
 def get_open_positions(symbol: str = None):
     params = {"symbol": symbol} if symbol else {}
-    return _get("/private/position/open_positions", params)
+    return _private_get("/private/position/open_positions", params)
 
 
 def submit_order(symbol: str, side: int, vol: float, price: float,
@@ -148,7 +186,11 @@ def submit_order(symbol: str, side: int, vol: float, price: float,
     if stop_loss_price: data["stopLossPrice"] = stop_loss_price
     if take_profit_price: data["takeProfitPrice"] = take_profit_price
     if external_oid: data["externalOid"] = external_oid
-    return _post("/private/order/submit", data)
+    if _has_web_auth:
+        return _private_post("/private/order/submit", data)
+    if _has_api_keys:
+        return _api_post_legacy("/private/order/submit", data)
+    raise Exception("Немає авторизації")
 
 
 def close_position(symbol: str, side: int, vol: float, price: float, position_id: int,
@@ -157,22 +199,35 @@ def close_position(symbol: str, side: int, vol: float, price: float, position_id
         "symbol": symbol, "side": side, "vol": vol, "price": price,
         "type": order_type, "openType": open_type, "positionId": position_id,
     }
-    return _post("/private/order/submit", data)
+    if _has_web_auth:
+        return _private_post("/private/order/submit", data)
+    if _has_api_keys:
+        return _api_post_legacy("/private/order/submit", data)
+    raise Exception("Немає авторизації")
 
 
 def set_leverage(symbol: str, leverage: int, open_type: int = 1, position_type: int = 1):
     data = {
-        "symbol": symbol,
         "leverage": leverage,
         "openType": open_type,
         "positionType": position_type,
+        "symbol": symbol,
+        "leverageSelected": False,
     }
-    return _post("/private/position/change_leverage", data)
+    if _has_web_auth:
+        return _private_post("/private/position/change_leverage", data)
+    if _has_api_keys:
+        return _api_post_legacy("/private/position/change_leverage", data)
+    raise Exception("Немає авторизації")
 
 
 def cancel_all_orders(symbol: str = None):
     data = {"symbol": symbol} if symbol else {}
-    return _post("/private/order/cancel_all", data)
+    if _has_web_auth:
+        return _private_post("/private/order/cancel_all", data)
+    if _has_api_keys:
+        return _api_post_legacy("/private/order/cancel_all", data)
+    raise Exception("Немає авторизації")
 
 
 def load_contract_sizes():
@@ -190,7 +245,7 @@ def load_contract_sizes():
                 "maxLeverage": int(c.get("maxLeverage", 50)),
             }
         except Exception:
-            pass  # skip one bad contract, don't break the batch
+            pass
 
 
 def get_contract_size(symbol: str) -> dict:
@@ -217,10 +272,17 @@ def get_all_contracts():
 
 
 def get_depth(symbol: str, limit: int = 5):
-    raw = _get("/contract/depth", {"symbol": symbol, "limit": limit})
-    if "data" in raw:
-        return raw["data"]
-    return raw
+    conn = http.client.HTTPSConnection("contract.mexc.com", timeout=10)
+    conn.request("GET", f"/api/v1/contract/depth/{symbol}?limit={limit}", headers=dict(_BASE_HEADERS))
+    resp = conn.getresponse()
+    raw = resp.read().decode()
+    conn.close()
+    if resp.status != 200:
+        raise Exception(f"HTTP {resp.status}: {raw[:200]}")
+    data = json.loads(raw) if raw else {}
+    if "data" in data:
+        return data["data"]
+    return data
 
 
 def get_orderbook_summary(symbol: str) -> dict | None:

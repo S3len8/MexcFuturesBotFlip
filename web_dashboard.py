@@ -1,5 +1,7 @@
 import time
+import json
 import threading
+import functools
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
@@ -13,7 +15,7 @@ from api.mexc import (get_ticker, get_open_positions, get_account_asset,
                        get_zero_fee_symbols, get_orderbook_summary,
                        get_all_tickers,
                        close_position, submit_order, set_leverage,
-                       calc_volume, get_max_leverage,
+                       calc_volume, get_max_leverage, has_api_keys,
                        is_auth_configured, MEXC_DEMO)
 import db
 
@@ -88,12 +90,70 @@ NON_CRYPTO = {
 }
 
 
+SYMBOL_MAP = {"TONCOIN": "TON"}
+MEXC_NAME = {v: k for k, v in SYMBOL_MAP.items()}
+
+def _canonical(name: str) -> str:
+    return SYMBOL_MAP.get(name, name)
+
+def _mexc_name(name: str) -> str:
+    return MEXC_NAME.get(name, name)
+
 def load_coins():
     raw = get_zero_fee_symbols()
     all_coins = sorted([s.replace("_USDT", "") for s in raw], key=lambda x: x)
     return [c for c in all_coins if not c.upper().endswith("STOCK") and c.upper() not in NON_CRYPTO]
 
 
+def setup_leverage_for_coins():
+    target = _settings.get("target_leverage", 50)
+    coins = []
+    try:
+        coins = load_coins()
+    except Exception:
+        print("[LEV] Не вдалося завантажити монети")
+        return
+    ok = 0
+    fail = 0
+    for coin in coins:
+        try:
+            sym = f"{coin}_USDT"
+            max_lev = get_max_leverage(sym)
+            lev = min(target, max_lev)
+            if lev < 1:
+                lev = 1
+            resp = set_leverage(sym, lev)
+            if resp.get("success"):
+                ok += 1
+            else:
+                msg = resp.get('msg', resp.get('message', 'невідомо'))
+                if fail < 5:
+                    print(f"[LEV] FAIL {sym}: {msg}")
+                fail += 1
+        except Exception as e:
+            if fail < 5:
+                print(f"[LEV] ERROR {coin}: {e}")
+            fail += 1
+        time.sleep(1.1)
+    print(f"[LEV] Плече встановлено: {ok} OK, {fail} FAIL (ціль={target}x)")
+
+
+_leverage_setup_done = False
+_leverage_setup_lock = threading.Lock()
+
+def _bg_setup_leverage():
+    global _leverage_setup_done
+    if _leverage_setup_done:
+        return
+    if not _leverage_setup_lock.acquire(blocking=False):
+        return
+    try:
+        setup_leverage_for_coins()
+        _leverage_setup_done = True
+    finally:
+        _leverage_setup_lock.release()
+
+_position_entry: dict[str, dict] = {}
 _trading_enabled = False
 _trade_stats = {"total": 0, "wins": 0, "losses": 0}
 _position_open_time: dict[str, float] = {}
@@ -121,10 +181,10 @@ _updater_thread: threading.Thread | None = None
 def fetch_binance_prices(symbols: list[str]) -> dict:
     if not symbols:
         return {}
-    joined = ",".join([f"{s}USDT" for s in symbols])
+    syms = [f"{_canonical(s)}USDT" for s in symbols]
     try:
         r = requests.get(f"{BINANCE_API}/fapi/v1/ticker/price",
-                         params={"symbols": f"[{joined}]"}, timeout=10)
+                         params={"symbols": json.dumps(syms)}, timeout=10)
         r.raise_for_status()
         return {item["symbol"]: float(item["price"]) for item in r.json()}
     except Exception:
@@ -171,7 +231,7 @@ def fetch_mexc_prices(symbols: list[str]) -> dict:
     return result
 
 
-def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[str]):
+def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[str], account: dict):
     global _trade_stats, _position_open_time, _spreads, _daily_trades, _daily_trades_date
     now_ts = time.time()
 
@@ -186,28 +246,30 @@ def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[str]):
     target_leverage = s.get("target_leverage", 50)
     max_trades = s.get("max_trades_per_day", 100)
 
+    missing_prices = 0
     for coin in coins:
         m_price = mexc.get(coin)
-        b_price = binance.get(f"{coin}USDT")
+        b_price = binance.get(f"{_canonical(coin)}USDT")
         if not m_price or not b_price:
+            missing_prices += 1
             continue
 
         deviation = (b_price - m_price) / m_price
+        dev_pct = deviation * 100
         in_pos = coin in pos_set
 
-        # Exit: convergence
-        if in_pos and abs(deviation) < CLOSE_THRESHOLD:
-            _do_close(coin, m_price, "convergence")
-
-        # Exit: stale
         if in_pos:
             ot = _position_open_time.get(coin, 0)
-            if ot and now_ts - ot > STALE_TIMEOUT:
-                _do_close(coin, m_price, f"stale {int(now_ts - ot)}s")
+            age = now_ts - ot if ot else 0
+            conv_ready = abs(deviation) < CLOSE_THRESHOLD
+            stale_ready = ot and age > STALE_TIMEOUT
+            if conv_ready or stale_ready:
+                reason = "convergence" if conv_ready else f"stale {age:.0f}s"
+                print(f"[EXIT] {coin}: dev={dev_pct:+.4f}% age={age:.0f}s MEXC={m_price} BINANCE={b_price} -> {reason}")
+                _do_close(coin, m_price, b_price, reason)
 
-        # Entry (skip if coin not in whitelist)
         if abs(deviation) >= DEV_THRESHOLD and not in_pos:
-            if _trading_coins and coin.upper() not in _trading_coins:
+            if _trading_coins and coin.upper() not in _trading_coins and _canonical(coin).upper() not in _trading_coins:
                 continue
             # Check spread before entering
             ob = _spreads.get(coin)
@@ -221,7 +283,7 @@ def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[str]):
                 continue
 
             sym = f"{coin}_USDT"
-            equity = _cache.get("account", {}).get("equity", 0)
+            equity = account.get("equity", 0)
             if equity <= 0:
                 print(f"[TRADE] SKIP {coin}: balance = 0 — онови MEXC_AUTH_TOKEN в .env")
                 continue
@@ -236,31 +298,46 @@ def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[str]):
             position_value = margin * leverage
             vol = calc_volume(sym, position_value, m_price)
             try:
-                set_leverage(sym, leverage)
                 side = 1 if deviation > 0 else 3
                 label = "LONG" if deviation > 0 else "SHORT"
                 resp = submit_order(sym, side, vol, m_price, leverage=leverage)
                 if resp.get("success"):
+                    _position_entry[coin] = {
+                        "entry_price": m_price,
+                        "entry_binance": b_price,
+                        "opened_at": time.time(),
+                        "side": label,
+                    }
                     _position_open_time[coin] = time.time()
                     _daily_trades += 1
-                    print(f"[TRADE] ENTER {label} {coin} @ {m_price:.4f} | margin=${margin:.2f} lev={leverage}x vol={vol}")
+                    print(f"[ENTER] {label} {coin} | dev={dev_pct:+.4f}% | MEXC={m_price:.4f} BINANCE={b_price:.4f} "
+                          f"| margin=${margin:.2f} lev={leverage}x vol={vol}")
+                else:
+                    msg = resp.get('msg', resp.get('message', 'невідома помилка'))
+                    print(f"[TRADE] FAIL {label} {coin} | {msg} | код={resp.get('code', '?')} | vol={vol} price={m_price}")
             except Exception as e:
-                print(f"[TRADE] {coin} error: {e}")
+                print(f"[TRADE] ERROR {coin} | exception: {e}")
+
+    if missing_prices:
+        print(f"[TRADE] Цикл: {missing_prices}/{len(coins)} монет без ціни (можливо проблема з API)")
 
     # Cleanup stale open_time entries
     for sym in list(_position_open_time.keys()):
-        if sym not in current_open:
+        if sym not in pos_set:
             del _position_open_time[sym]
 
 
-def _do_close(coin: str, price: float, reason: str):
-    global _trade_stats
+def _do_close(coin: str, price: float, binance_price: float, reason: str):
+    global _trade_stats, _position_entry
     try:
         raw = get_open_positions()
         if not (raw.get("success") and raw.get("data")):
+            print(f"[TRADE] CLOSE SKIP {coin} — {reason}: порожня відповідь get_open_positions")
             return
+        found = False
         for p in raw["data"]:
             if p["symbol"].replace("_USDT", "") == coin and float(p.get("holdVol", 0)) > 0:
+                found = True
                 close_side = 4 if p.get("positionType") == 1 else 2
                 side_str = "LONG" if p.get("positionType") == 1 else "SHORT"
                 entry_price = float(p.get("holdAvgPrice", 0))
@@ -269,7 +346,7 @@ def _do_close(coin: str, price: float, reason: str):
                 pnl_percent = ((price - entry_price) / entry_price * 100) if side_str == "LONG" else ((entry_price - price) / entry_price * 100)
                 opened_ts = _position_open_time.get(coin, 0)
 
-                close_position(
+                close_resp = close_position(
                     symbol=p["symbol"],
                     side=close_side,
                     vol=volume,
@@ -277,27 +354,42 @@ def _do_close(coin: str, price: float, reason: str):
                     position_id=p["positionId"],
                 )
 
-                _trade_stats["total"] += 1
-                if pnl >= 0:
-                    _trade_stats["wins"] += 1
-                else:
-                    _trade_stats["losses"] += 1
-                print(f"[TRADE] CLOSE {coin} — {reason} PnL={pnl:+.2f}")
+                if close_resp.get("success"):
+                    _trade_stats["total"] += 1
+                    if pnl >= 0:
+                        _trade_stats["wins"] += 1
+                    else:
+                        _trade_stats["losses"] += 1
+                    time_held = time.time() - opened_ts if opened_ts else 0
+                    entry_info = _position_entry.pop(coin, {})
+                    e_binance = entry_info.get("entry_binance") or 0
+                    print(f"[EXIT] CLOSE {side_str} {coin} | {reason} | "
+                          f"MEXC: {entry_price:.4f} -> {price:.4f} | "
+                          f"BINANCE: {e_binance:.4f} -> {binance_price:.4f} | "
+                          f"dev={((price-entry_price)/entry_price*100):+.4f}% | "
+                          f"PnL={pnl:+.2f}$ held={time_held:.0f}s vol={volume}")
 
-                db.save_trade(
-                    symbol=coin,
-                    side=side_str,
-                    entry_price=entry_price,
-                    exit_price=price,
-                    volume=volume,
-                    pnl=pnl,
-                    pnl_percent=pnl_percent,
-                    reason=reason,
-                    opened_at=opened_ts,
-                )
+                    db.save_trade(
+                        symbol=coin,
+                        side=side_str,
+                        entry_price=entry_price,
+                        exit_price=price,
+                        volume=volume,
+                        pnl=pnl,
+                        pnl_percent=pnl_percent,
+                        reason=reason,
+                        opened_at=opened_ts,
+                        entry_binance_price=e_binance,
+                        exit_binance_price=binance_price,
+                    )
+                else:
+                    msg = close_resp.get('msg', close_resp.get('message', 'невідома помилка'))
+                    print(f"[TRADE] CLOSE FAIL {coin} — {reason} | {msg} | код={close_resp.get('code', '?')}")
                 break
+        if not found:
+            print(f"[TRADE] CLOSE SKIP {coin} — {reason}: позицію не знайдено серед відкритих")
     except Exception as e:
-        print(f"[TRADE] CLOSE {coin} error: {e}")
+        print(f"[TRADE] CLOSE ERROR {coin} — {reason} | exception: {e}")
 
 
 def update_cache():
@@ -384,13 +476,16 @@ def update_cache():
                     pnl_pct = ((cur - entry) / entry * 100) if side == "LONG" else ((entry - cur) / entry * 100)
                     pnl_usd = float(p.get("unrealized", 0))
                     total_pnl += pnl_usd
+                    if sym not in _position_open_time:
+                        open_ts = float(p.get("openTime", 0)) / 1000
+                        _position_open_time[sym] = open_ts if open_ts > 0 else time.time()
                     ot = _position_open_time.get(sym, 0)
                     pos_set.add(sym)
                     positions_data.append({
                         "symbol": sym, "side": side, "status": "open",
                         "entry_price": entry, "current_price": cur,
                         "pnl": round(pnl_usd, 2), "pnl_percent": round(pnl_pct, 2),
-                        "open_time": datetime.fromtimestamp(ot).strftime("%H:%M:%S") if ot else "",
+                        "open_time": datetime.fromtimestamp(ot).strftime("%Y-%m-%d %H:%M:%S") if ot else "",
                         "age": round(time.time() - ot) if ot else 0,
                         "volume": float(p.get("holdVol", 0)),
                     })
@@ -402,7 +497,7 @@ def update_cache():
             SPREAD_BUDGET = 20
 
             for coin in coins:
-                b = binance_prices.get(f"{coin}USDT")
+                b = binance_prices.get(f"{_canonical(coin)}USDT")
                 m = mexc_prices.get(coin)
                 if b and m:
                     dev_val = (b - m) / m * 100
@@ -420,7 +515,7 @@ def update_cache():
 
                 ob = _spreads.get(coin)
                 coins_data.append({
-                    "symbol": coin,
+                    "symbol": _canonical(coin),
                     "binance": round(b, 4) if b else None,
                     "mexc": round(m, 4) if m else None,
                     "deviation": deviation,
@@ -461,11 +556,21 @@ def update_cache():
                 update_cache._diag_cycle += 1
                 if update_cache._diag_cycle % 5 == 0:
                     dev_coins = sum(1 for c in coins if abs(
-                        ((binance_prices.get(f"{c}USDT") or 0) - (mexc_prices.get(c) or 0)) / (mexc_prices.get(c) or 1)
+                        ((binance_prices.get(f"{_canonical(c)}USDT") or 0) - (mexc_prices.get(c) or 0)) / (mexc_prices.get(c) or 1)
                     ) >= DEV_THRESHOLD)
-                    print(f"[DIAG] Цикл #{update_cache._diag_cycle}: equity=${account.get('equity', 0):.2f}, "
-                          f"монет з dev≥0.1%: {dev_coins}, в позиції: {len(pos_set)}")
-                run_trading(mexc_prices, binance_prices, coins, pos_set)
+                    lines = [f"[DIAG] Цикл #{update_cache._diag_cycle}: equity=${account.get('equity', 0):.2f}, "
+                             f"dev≥0.1%: {dev_coins}, в позиції: {len(pos_set)}"]
+                    if pos_set:
+                        for c in sorted(pos_set):
+                            mp = mexc_prices.get(c, 0)
+                            bp = binance_prices.get(f"{_canonical(c)}USDT", 0)
+                            d = ((bp - mp) / mp * 100) if mp else 0
+                            ot = _position_open_time.get(c, 0)
+                            age = time.time() - ot if ot else 0
+                            lines.append(f"  {c}: dev={d:+.4f}% age={age:.0f}s MEXC={mp} BINANCE={bp}")
+                    for l in lines:
+                        print(l)
+                run_trading(mexc_prices, binance_prices, coins, pos_set, account)
 
             # ── publish cache ────────────────────────────────────────────
             _cache = {
@@ -501,6 +606,10 @@ _LIVE_HTML = (_HERE / "templates" / "live_dashboard.html").read_text(encoding="u
 @app.on_event("startup")
 def start_updater():
     global _updater_thread
+    if is_auth_configured():
+        print(f"[DASHBOARD] MEXC_AUTH_TOKEN знайдено, авторизація через Web ID (куки)")
+    else:
+        print(f"[DASHBOARD] УВАГА: MEXC_AUTH_TOKEN не знайдено! Торгівля недоступна. Онови .env")
     try:
         db.init_db()
     except Exception as e:
@@ -528,8 +637,9 @@ async def api_live():
 
 @app.post("/api/emergency_stop")
 async def emergency_stop():
-    global _trading_enabled
+    global _trading_enabled, _leverage_setup_done
     _trading_enabled = False
+    _leverage_setup_done = False
     _cache["trading"] = False
     _cache["bot_status"] = "stopped"
     return JSONResponse({"success": True, "message": "Торгівлю зупинено"})
@@ -539,7 +649,10 @@ async def emergency_stop():
 async def trading_start():
     global _trading_enabled
     if not is_auth_configured():
-        return JSONResponse({"success": False, "error": "WEB токен або API ключі не налаштовані. Перевір .env"})
+        print("[DASHBOARD] Торгівлю не запущено — MEXC_AUTH_TOKEN не налаштовано")
+        return JSONResponse({"success": False, "error": "MEXC_AUTH_TOKEN не налаштований. Перевір .env"})
+    # Встановлюємо плече у фоні — не блокуємо відповідь
+    threading.Thread(target=_bg_setup_leverage, daemon=True).start()
     _trading_enabled = True
     _cache["trading"] = True
     _cache["bot_status"] = "running"
@@ -549,8 +662,9 @@ async def trading_start():
 
 @app.post("/api/trading/stop")
 async def trading_stop():
-    global _trading_enabled
+    global _trading_enabled, _leverage_setup_done
     _trading_enabled = False
+    _leverage_setup_done = False
     _cache["trading"] = False
     _cache["bot_status"] = "stopped"
     print("[DASHBOARD] Торгівлю зупинено з дашборду")
@@ -563,7 +677,8 @@ CLOSE_THRESHOLD_PCT = 0.02
 @app.get("/api/coin_history/{symbol}")
 async def coin_history(symbol: str):
     symbol = symbol.upper()
-    history = list(_price_history.get(symbol, []))
+    key = _mexc_name(symbol)
+    history = list(_price_history.get(key, []))
     if not history:
         return JSONResponse({"symbol": symbol, "history": [], "stats": {}})
 
@@ -602,21 +717,30 @@ async def api_close_position(req: Request):
     try:
         pos_list = get_open_positions()
         if not pos_list.get("success"):
+            print(f"[DASHBOARD] Ручне закриття {symbol} — помилка отримання позицій: {pos_list.get('msg', pos_list.get('message', 'невідомо'))}")
             return JSONResponse({"success": False, "error": "Cannot fetch positions"})
         for p in pos_list.get("data", []):
             sym = p["symbol"].replace("_USDT", "")
             if sym == symbol and float(p.get("holdVol", 0)) > 0:
                 close_side = 4 if p.get("positionType") == 1 else 2
-                close_position(
+                close_resp = close_position(
                     symbol=p["symbol"],
                     side=close_side,
                     vol=float(p["holdVol"]),
                     price=float(p.get("markPrice", 0)),
                     position_id=p["positionId"],
                 )
-                return JSONResponse({"success": True, "message": f"{symbol} closed"})
+                if close_resp.get("success"):
+                    print(f"[DASHBOARD] Ручне закриття {symbol} — успішно")
+                    return JSONResponse({"success": True, "message": f"{symbol} closed"})
+                else:
+                    msg = close_resp.get('msg', close_resp.get('message', 'помилка'))
+                    print(f"[DASHBOARD] Ручне закриття {symbol} — невдало: {msg}")
+                    return JSONResponse({"success": False, "error": msg})
+        print(f"[DASHBOARD] Ручне закриття {symbol} — позицію не знайдено")
         return JSONResponse({"success": False, "error": "Position not found"})
     except Exception as e:
+        print(f"[DASHBOARD] Ручне закриття {symbol} — exception: {e}")
         return JSONResponse({"success": False, "error": str(e)})
 
 
@@ -660,5 +784,7 @@ async def api_set_settings(req: Request):
 
 
 if __name__ == "__main__":
-    print("CryptoBot v2.0 Live Dashboard: http://localhost:5000")
-    uvicorn.run("web_dashboard:app", host="0.0.0.0", port=5000, log_level="warning", reload=True)
+    mode = "DEMO (testnet)" if MEXC_DEMO else "LIVE (реальний)"
+    auth = "ТОКЕН НАЛАШТОВАНО" if is_auth_configured() else "ТОКЕН ВІДСУТНІЙ — торгівля недоступна"
+    print(f"CryptoBot v2.0 Live Dashboard: http://localhost:5000  |  {mode}  |  {auth}")
+    uvicorn.run("web_dashboard:app", host="0.0.0.0", port=5000, log_level="warning", reload=False)
