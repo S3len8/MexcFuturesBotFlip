@@ -342,6 +342,60 @@ td.open-status.closed { background: rgba(156,163,175,0.15); color: #9CA3AF; }
 .flash-pnl-up { animation: flash-green 0.3s ease; }
 .flash-pnl-down { animation: flash-red 0.3s ease; }
 
+/* Tabs */
+.tabs {
+  display: flex;
+  gap: 4px;
+  background: #131926;
+  padding: 4px;
+  border-radius: 10px;
+  margin-bottom: 20px;
+}
+.tab-btn {
+  padding: 10px 20px;
+  border-radius: 8px;
+  font-weight: 600;
+  font-size: 13px;
+  cursor: pointer;
+  font-family: 'Inter', sans-serif;
+  border: none;
+  background: transparent;
+  color: #9CA3AF;
+  transition: all 0.2s;
+  flex: 1;
+  text-align: center;
+}
+.tab-btn:hover { color: #F3F4F6; background: rgba(255,255,255,0.05); }
+.tab-btn.active { background: #1F2937; color: #F3F4F6; }
+.tab-content { display: none; }
+.tab-content.active { display: block; }
+
+/* Paper header */
+.paper-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 16px 24px;
+  background: #161B26;
+  border-radius: 12px;
+  border: 1px solid #1F2937;
+  margin-bottom: 20px;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.paper-info {
+  display: flex;
+  align-items: center;
+  gap: 24px;
+  flex-wrap: wrap;
+}
+.paper-stat { text-align: center; }
+.paper-stat-value { font-weight: 700; font-size: 16px; }
+.paper-stat-value.positive { color: #10B981; }
+.paper-stat-value.negative { color: #EF4444; }
+.paper-stat-label { font-size: 11px; color: #9CA3AF; text-transform: uppercase; letter-spacing: 0.5px; margin-top: 2px; }
+.paper-actions { display: flex; gap: 8px; }
+
 /* Responsive */
 @media (max-width: 768px) {
   body { padding: 12px; }
@@ -392,6 +446,15 @@ td.open-status.closed { background: rgba(156,163,175,0.15); color: #9CA3AF; }
   </button>
 </div>
 
+<!-- Tabs -->
+<div class="tabs">
+  <button class="tab-btn active" data-tab="real">Real Trading</button>
+  <button class="tab-btn" data-tab="paper">Paper Trading</button>
+</div>
+
+<!-- Real Trading Tab -->
+<div class="tab-content active" id="tab-real">
+
 <!-- Stats Row -->
 <div class="stats-row">
   <div class="stat-card">
@@ -441,7 +504,10 @@ td.open-status.closed { background: rgba(156,163,175,0.15); color: #9CA3AF; }
 </div>
 
 <!-- Trade History -->
-<div class="section-title">Історія угод</div>
+<div class="section-title" style="display:flex;justify-content:space-between;align-items:center">
+  <span>Історія угод</span>
+  <a href="/api/trades/csv" download style="background:#1F2937;color:#F3F4F6;border:1px solid #374151;padding:6px 14px;border-radius:6px;font-size:12px;font-weight:600;text-decoration:none;font-family:'Inter',sans-serif;cursor:pointer">⬇ CSV</a>
+</div>
 <div class="table-wrap">
   <table>
     <thead>
@@ -483,6 +549,137 @@ td.open-status.closed { background: rgba(156,163,175,0.15); color: #9CA3AF; }
     </thead>
     <tbody id="coinsTable"></tbody>
   </table>
+</div>
+
+</div><!-- /tab-real -->
+
+<!-- Paper Trading Tab -->
+<div class="tab-content" id="tab-paper">
+
+<div class="paper-header">
+  <div class="paper-info">
+    <div class="paper-stat">
+      <div class="paper-stat-value" id="paperBalance">$20.00</div>
+      <div class="paper-stat-label">Balance</div>
+    </div>
+    <div class="paper-stat">
+      <div class="paper-stat-value positive" id="paperEquity">$20.00</div>
+      <div class="paper-stat-label">Equity</div>
+    </div>
+    <div class="paper-stat">
+      <div class="paper-stat-value" id="paperMargin">$0.00</div>
+      <div class="paper-stat-label">Margin Used</div>
+    </div>
+    <div class="paper-stat">
+      <div class="paper-stat-value" id="paperAvailable">$20.00</div>
+      <div class="paper-stat-label">Available</div>
+    </div>
+  </div>
+  <div class="paper-actions">
+    <button class="trading-btn" id="paperTradingBtn">
+      <span id="paperTradingIcon">▶</span> <span id="paperTradingLabel">Start Paper</span>
+    </button>
+    <button class="coins-btn" id="paperCoinsBtn">
+      <span>🪙</span> <span id="paperCoinsLabel">All</span>
+    </button>
+    <button class="settings-btn" id="paperSettingsBtn">
+      <span>⚙</span>
+    </button>
+    <button class="emergency-btn" id="paperResetBtn" style="background:#374151;border-color:#6B7280;padding:10px 16px">
+      <span>↺</span> Reset
+    </button>
+  </div>
+</div>
+
+<div class="stats-row">
+  <div class="stat-card">
+    <div class="stat-card-label">Open Positions</div>
+    <div class="stat-card-value" id="psOpenCount">0</div>
+  </div>
+  <div class="stat-card">
+    <div class="stat-card-label">Winrate</div>
+    <div class="stat-card-value" id="psWinrate">0%</div>
+    <div class="stat-card-sub" id="psWinrateSub">W 0 / L 0</div>
+  </div>
+  <div class="stat-card">
+    <div class="stat-card-label">Total Trades</div>
+    <div class="stat-card-value" id="psTotalTrades">0</div>
+  </div>
+  <div class="stat-card">
+    <div class="stat-card-label">PnL</div>
+    <div class="stat-card-value" id="psPnL">$0.00</div>
+    <div class="stat-card-sub" id="psPnLSub">0 trades</div>
+  </div>
+</div>
+
+<div class="section-title">Paper позиції</div>
+<div class="positions-grid" id="paperPositionsGrid"></div>
+
+<div class="section-title" style="display:flex;justify-content:space-between;align-items:center">
+  <span>Paper історія угод</span>
+  <a href="/api/paper/trades/csv" download style="background:#1F2937;color:#F3F4F6;border:1px solid #374151;padding:6px 14px;border-radius:6px;font-size:12px;font-weight:600;text-decoration:none;font-family:'Inter',sans-serif;cursor:pointer">⬇ CSV</a>
+</div>
+<div class="table-wrap">
+  <table>
+    <thead>
+      <tr>
+        <th>Час відкриття</th>
+        <th>Час закриття</th>
+        <th>Монета</th>
+        <th>Сторона</th>
+        <th>Вхід</th>
+        <th>Вихід</th>
+        <th>Маржа</th>
+        <th>PnL ($)</th>
+        <th>PnL %</th>
+        <th>Причина</th>
+      </tr>
+    </thead>
+    <tbody id="paperTradesTable"></tbody>
+  </table>
+</div>
+
+</div><!-- /tab-paper -->
+
+<!-- Reset Paper Modal -->
+<div class="modal-overlay" id="paperResetModal">
+  <div class="modal">
+    <h3>↺ Скинути Paper bot</h3>
+    <p>Ви дійсно хочете скинути paper account? Усі дані та історію угод буде видалено.</p>
+    <div class="modal-actions">
+      <button class="modal-btn cancel" id="paperResetCancel">Скасувати</button>
+      <button class="modal-btn danger" id="paperResetConfirm">Скинути</button>
+    </div>
+  </div>
+</div>
+
+<!-- Paper Settings Modal -->
+<div class="modal-overlay" id="paperSettingsModal">
+  <div class="modal" style="max-width:450px">
+    <h3>⚙ Налаштування Paper бота</h3>
+    <div style="display:flex;flex-direction:column;gap:16px;margin:16px 0">
+      <div>
+        <label style="font-size:12px;color:#9CA3AF;display:block;margin-bottom:4px">Маржа на угоду ($)</label>
+        <input type="number" id="psMargin" step="0.5" min="1" max="100" style="width:100%;background:#0B0F19;color:#F3F4F6;border:1px solid #1F2937;border-radius:8px;padding:10px 12px;font-family:'Inter',sans-serif;font-size:14px;outline:none">
+      </div>
+      <div>
+        <label style="font-size:12px;color:#9CA3AF;display:block;margin-bottom:4px">Плече</label>
+        <input type="number" id="psLeverage" step="1" min="1" max="500" style="width:100%;background:#0B0F19;color:#F3F4F6;border:1px solid #1F2937;border-radius:8px;padding:10px 12px;font-family:'Inter',sans-serif;font-size:14px;outline:none">
+      </div>
+      <div>
+        <label style="font-size:12px;color:#9CA3AF;display:block;margin-bottom:4px">Stop-loss (%)</label>
+        <input type="number" id="psStopLoss" step="0.5" min="-50" max="0" style="width:100%;background:#0B0F19;color:#F3F4F6;border:1px solid #1F2937;border-radius:8px;padding:10px 12px;font-family:'Inter',sans-serif;font-size:14px;outline:none">
+      </div>
+      <div>
+        <label style="font-size:12px;color:#9CA3AF;display:block;margin-bottom:4px">Take-profit (%)</label>
+        <input type="number" id="psTakeProfit" step="0.5" min="0" max="50" style="width:100%;background:#0B0F19;color:#F3F4F6;border:1px solid #1F2937;border-radius:8px;padding:10px 12px;font-family:'Inter',sans-serif;font-size:14px;outline:none">
+      </div>
+    </div>
+    <div style="display:flex;gap:8px;justify-content:flex-end">
+      <button class="modal-btn cancel" id="paperSettingsCancel">Скасувати</button>
+      <button class="modal-btn" style="background:#10B981;color:#fff" id="paperSettingsSave">Зберегти</button>
+    </div>
+  </div>
 </div>
 
 <!-- Emergency Stop Modal -->
@@ -646,8 +843,8 @@ function renderPositionsGrid(positions, prices) {
           <span class="position-side ${sideClass}">${p.side}</span>
         </div>
         <div class="position-pnl ${pnlClass}">
-          ${pnlPercent >= 0 ? '+' : ''}$${fmt(p.pnl, 2)}
-          <div class="position-pnl-label">${pnlPercent >= 0 ? '+' : ''}${fmt(pnlPercent, 2)}%</div>
+          ${pnlPercent >= 0 ? '+' : ''}$${Math.abs(p.pnl) < 0.01 ? Number(p.pnl).toFixed(4) : fmt(p.pnl, 2)}
+          <div class="position-pnl-label">${pnlPercent >= 0 ? '+' : ''}${Math.abs(pnlPercent) < 0.01 ? Number(pnlPercent).toFixed(4) : fmt(pnlPercent, 2)}%</div>
         </div>
       </div>
       <div class="position-details">
@@ -693,10 +890,11 @@ function renderPositionsTable(positions) {
       <td>${p.open_time || '-'}</td>
       <td>$${fmt(p.entry_price, 4)}</td>
       <td>$${fmt(p.current_price || p.exit_price, 4)}</td>
-      <td class="${pnlClass}">${p.pnl >= 0 ? '+' : ''}$${fmt(p.pnl, 2)}</td>
-      <td class="${pnlClass}">${p.pnl_percent >= 0 ? '+' : ''}${fmt(p.pnl_percent, 2)}%</td>
-      <td>${closeBtn}</td>
-    </tr>`;
+        <td class="${pnlClass}">${p.pnl >= 0 ? '+' : ''}$${Math.abs(p.pnl) < 0.01 ? Number(p.pnl).toFixed(4) : fmt(p.pnl, 2)}</td>
+        <td class="${pnlClass}">${p.pnl_percent >= 0 ? '+' : ''}${Math.abs(p.pnl_percent) < 0.01 ? Number(p.pnl_percent).toFixed(4) : fmt(p.pnl_percent, 2)}%</td>
+        <td>${closeBtn}</td>
+      </tr>
+    `;
   }).join('');
 }
 
@@ -765,8 +963,8 @@ async function renderTradeHistory() {
         <td style="font-size:12px">$${fmt(t.entry_binance_price, 4)}</td>
         <td style="font-size:12px">$${fmt(t.exit_binance_price, 4)}</td>
         <td>${fmt(t.volume, 2)}</td>
-        <td class="${pnlClass}">${t.pnl >= 0 ? '+' : ''}$${fmt(t.pnl, 2)}</td>
-        <td class="${pnlClass}">${t.pnl_percent >= 0 ? '+' : ''}${fmt(t.pnl_percent, 2)}%</td>
+        <td class="${pnlClass}">${t.pnl >= 0 ? '+' : ''}$${Math.abs(t.pnl) < 0.01 ? Number(t.pnl).toFixed(4) : fmt(t.pnl, 2)}</td>
+        <td class="${pnlClass}">${t.pnl_percent >= 0 ? '+' : ''}${Math.abs(t.pnl_percent) < 0.01 ? Number(t.pnl_percent).toFixed(4) : fmt(t.pnl_percent, 2)}%</td>
         <td style="font-size:12px;color:#9CA3AF">${t.reason || '-'}</td>
       </tr>`;
     }).join('');
@@ -878,6 +1076,215 @@ async function closePosition(symbol) {
   } catch (e) { alert('Помилка: ' + e); }
 }
 
+// Tab switching
+document.querySelectorAll('.tab-btn').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+    document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
+    btn.classList.add('active');
+    document.getElementById('tab-' + btn.dataset.tab).classList.add('active');
+  });
+});
+
+// Paper rendering in fetchData — add after coins section
+const _origFetch = fetchData;
+fetchData = async function() {
+  await _origFetch.call(this);
+  try {
+    const r = await fetch(API);
+    const d = await r.json();
+    const paper = d.paper || {};
+
+    // Paper button
+    const pBtn = document.getElementById('paperTradingBtn');
+    const pIcon = document.getElementById('paperTradingIcon');
+    const pLabel = document.getElementById('paperTradingLabel');
+    if (paper.enabled) {
+      pBtn.classList.add('active');
+      pIcon.textContent = '⏸';
+      pLabel.textContent = 'Stop Paper';
+    } else {
+      pBtn.classList.remove('active');
+      pIcon.textContent = '▶';
+      pLabel.textContent = 'Start Paper';
+    }
+
+    // Paper settings
+    window._lastPaperSettings = paper.settings || {};
+
+    // Paper coins label
+    const tc = d.trading_coins;
+    document.getElementById('paperCoinsLabel').textContent = tc && tc.length ? tc.length : 'All';
+
+    // Paper account info
+    document.getElementById('paperBalance').textContent = '$' + fmt(paper.balance, 2);
+    const eqEl = document.getElementById('paperEquity');
+    eqEl.textContent = '$' + fmt(paper.equity, 2);
+    eqEl.className = 'paper-stat-value ' + ((paper.equity || 0) >= (paper.initial_balance || 20) ? 'positive' : 'negative');
+    document.getElementById('paperMargin').textContent = '$' + fmt(paper.margin_used, 2);
+    document.getElementById('paperAvailable').textContent = '$' + fmt(paper.available_margin, 2);
+
+    // Paper stats
+    const paperPositions = paper.positions || [];
+    document.getElementById('psOpenCount').textContent = paperPositions.length;
+    document.getElementById('psWinrate').textContent = (paper.winrate || 0) + '%';
+    document.getElementById('psWinrateSub').textContent = 'W ' + (paper.wins || 0) + ' / L ' + (paper.losses || 0);
+    document.getElementById('psTotalTrades').textContent = paper.total_trades || 0;
+    const paperPnL = (paper.equity || 0) - (paper.initial_balance || 20);
+    const psPnLEl = document.getElementById('psPnL');
+    psPnLEl.textContent = (paperPnL >= 0 ? '+' : '') + '$' + (Math.abs(paperPnL) < 0.01 ? Number(paperPnL).toFixed(4) : fmt(paperPnL, 2));
+    psPnLEl.className = 'stat-card-value ' + (paperPnL >= 0 ? 'positive' : 'negative');
+    document.getElementById('psPnLSub').textContent = (paper.total_trades || 0) + ' trades';
+
+    // Paper positions grid
+    renderPaperPositionsGrid(paperPositions);
+
+    // Paper trade history
+    renderPaperTradeHistory(paper.trade_history || []);
+  } catch (e) { /* silent */ }
+};
+
+function renderPaperPositionsGrid(positions) {
+  const grid = document.getElementById('paperPositionsGrid');
+  if (!positions.length) {
+    grid.innerHTML = '<div class="empty-state" style="grid-column:1/-1"><div class="empty-state-icon">📭</div><div class="empty-state-text">Немає активних paper позицій</div></div>';
+    return;
+  }
+  grid.innerHTML = positions.map(p => {
+    const pnlClass = p.pnl >= 0 ? 'positive' : 'negative';
+    const sideClass = p.side === 'LONG' ? 'long' : 'short';
+    const ageRatio = Math.min((p.age || 0) / 15, 1);
+    return `<div class="position-card">
+      <div class="position-card-header">
+        <div>
+          <div class="position-symbol">${p.symbol}</div>
+          <span class="position-side ${sideClass}">${p.side}</span>
+          <span style="font-size:10px;color:#9CA3AF;margin-left:8px">${p.leverage}x</span>
+        </div>
+        <div class="position-pnl ${pnlClass}">
+          ${p.pnl >= 0 ? '+' : ''}$${Math.abs(p.pnl) < 0.01 ? Number(p.pnl).toFixed(4) : fmt(p.pnl, 2)}
+          <div class="position-pnl-label">${p.pnl >= 0 ? '+' : ''}${Math.abs(p.pnl_percent) < 0.01 ? Number(p.pnl_percent).toFixed(4) : fmt(p.pnl_percent, 2)}%</div>
+        </div>
+      </div>
+      <div class="position-details">
+        <div class="position-detail-item">
+          <div class="position-detail-label">Час відкриття</div>
+          <div class="position-detail-value">${p.open_time || '-'}</div>
+        </div>
+        <div class="position-detail-item">
+          <div class="position-detail-label">Вік</div>
+          <div class="position-detail-value">${p.age ? p.age.toFixed(0) + 's' : '-'}</div>
+        </div>
+        <div class="position-detail-item">
+          <div class="position-detail-label">Ціна входу</div>
+          <div class="position-detail-value">$${fmt(p.entry_price, 4)}</div>
+        </div>
+        <div class="position-detail-item">
+          <div class="position-detail-label">Поточна ціна</div>
+          <div class="position-detail-value ${pnlClass}">$${fmt(p.current_price, 4)}</div>
+        </div>
+      </div>
+      <div class="position-progress-bar">
+        <div class="position-progress-fill ${pnlClass}" style="width:${ageRatio * 100}%"></div>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+function renderPaperTradeHistory(trades) {
+  const tbody = document.getElementById('paperTradesTable');
+  if (!trades.length) {
+    tbody.innerHTML = '<tr><td colspan="10" class="empty-state" style="padding:40px;text-align:center;color:#9CA3AF">Немає закритих paper угод</td></tr>';
+    return;
+  }
+  tbody.innerHTML = trades.map(t => {
+    const pnlClass = t.pnl >= 0 ? 'positive' : 'negative';
+    const sideClass = t.side === 'LONG' ? 'long' : 'short';
+    return `<tr>
+      <td style="font-size:11px">${t.open_time || '-'}</td>
+      <td style="font-size:11px">${t.close_time || '-'}</td>
+      <td><strong>${t.symbol}</strong></td>
+      <td><span class="position-side ${sideClass}" style="font-size:10px">${t.side}</span></td>
+      <td>$${fmt(t.entry_price, 4)}</td>
+      <td>$${fmt(t.exit_price, 4)}</td>
+      <td>$${fmt(t.margin, 2)}</td>
+      <td class="${pnlClass}">${t.pnl >= 0 ? '+' : ''}$${Math.abs(t.pnl) < 0.01 ? Number(t.pnl).toFixed(4) : fmt(t.pnl, 2)}</td>
+      <td class="${pnlClass}">${t.pnl_percent >= 0 ? '+' : ''}${Math.abs(t.pnl_percent) < 0.01 ? Number(t.pnl_percent).toFixed(4) : fmt(t.pnl_percent, 2)}%</td>
+      <td style="font-size:12px;color:#9CA3AF">${t.reason || '-'}</td>
+    </tr>`;
+  }).join('');
+}
+
+// Paper start/stop
+document.getElementById('paperTradingBtn').addEventListener('click', async () => {
+  const wasActive = document.getElementById('paperTradingBtn').classList.contains('active');
+  const endpoint = wasActive ? '/api/paper/stop' : '/api/paper/start';
+  try {
+    const r = await fetch(endpoint, { method: 'POST' });
+    const d = await r.json();
+    if (d.success) fetchData();
+  } catch (e) { console.error(e); }
+});
+
+// Paper coins filter (reuse real bot coins modal)
+document.getElementById('paperCoinsBtn').addEventListener('click', () => {
+  fetch('/api/trading_coins').then(r => r.json()).then(d => {
+    document.getElementById('coinsInput').value = (d.coins || []).join('\n');
+    document.getElementById('coinsModal').classList.add('active');
+  });
+});
+
+// Paper settings
+document.getElementById('paperSettingsBtn').addEventListener('click', () => {
+  const s = (window._lastPaperSettings || {});
+  document.getElementById('psMargin').value = s.margin_per_trade ?? 5;
+  document.getElementById('psLeverage').value = s.leverage ?? 50;
+  document.getElementById('psStopLoss').value = s.stop_loss_pct ?? -5;
+  document.getElementById('psTakeProfit').value = s.take_profit_pct ?? 5;
+  document.getElementById('paperSettingsModal').classList.add('active');
+});
+document.getElementById('paperSettingsCancel').addEventListener('click', () => {
+  document.getElementById('paperSettingsModal').classList.remove('active');
+});
+document.getElementById('paperSettingsSave').addEventListener('click', async () => {
+  const body = {
+    margin_per_trade: parseFloat(document.getElementById('psMargin').value) || 5,
+    leverage: parseInt(document.getElementById('psLeverage').value) || 50,
+    stop_loss_pct: parseFloat(document.getElementById('psStopLoss').value) || -5,
+    take_profit_pct: parseFloat(document.getElementById('psTakeProfit').value) || 5,
+  };
+  try {
+    const r = await fetch('/api/paper/settings', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(body),
+    });
+    const d = await r.json();
+    if (d.success) {
+      document.getElementById('paperSettingsModal').classList.remove('active');
+      window._lastPaperSettings = d.settings;
+    }
+  } catch (e) { console.error(e); }
+});
+document.getElementById('paperSettingsModal').addEventListener('click', function(e) { if (e.target === this) this.classList.remove('active'); });
+
+// Paper reset
+document.getElementById('paperResetBtn').addEventListener('click', () => {
+  document.getElementById('paperResetModal').classList.add('active');
+});
+document.getElementById('paperResetCancel').addEventListener('click', () => {
+  document.getElementById('paperResetModal').classList.remove('active');
+});
+document.getElementById('paperResetConfirm').addEventListener('click', async () => {
+  document.getElementById('paperResetModal').classList.remove('active');
+  try {
+    const r = await fetch('/api/paper/reset', { method: 'POST' });
+    const d = await r.json();
+    if (d.success) fetchData();
+  } catch (e) { console.error(e); }
+});
+document.getElementById('paperResetModal').addEventListener('click', function(e) { if (e.target === this) this.classList.remove('active'); });
+
 </script>
 
 <!-- Chart Modal -->
@@ -981,7 +1388,7 @@ document.getElementById('chartModal').addEventListener('click', function(e) { if
 document.addEventListener('keydown', function(e) { if (e.key === 'Escape') closeChart(); });
 
 fetchData();
-setInterval(fetchData, 2000);
+setInterval(fetchData, 1000);
 </script>
 
 </body>

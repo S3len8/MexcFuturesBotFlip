@@ -12,9 +12,9 @@ INITIAL_BALANCE = 20.0
 MARGIN_PER_TRADE = 5.0
 LEVERAGE = 50
 STALE_TIMEOUT = 15       # close if position held > 15s without convergence
-MAX_HOLD_TIME = 300      # hard max position lifetime (5 хв)
+MAX_HOLD_TIME = 15       # hard max position lifetime
 STOP_LOSS_PCT = -5.0     # close if P&L drops below this %
-TAKE_PROFIT_PCT = 3.0    # close if P&L exceeds this %
+TAKE_PROFIT_PCT = 5.0    # close if P&L exceeds this %
 
 
 @dataclass
@@ -50,42 +50,53 @@ class PaperAccount:
     def available_margin(self) -> float:
         return self.balance - self.margin_used
 
+    def _margin_for_trade(self) -> float:
+        bal = self.balance
+        if bal <= 20:
+            return bal * 0.25
+        elif bal >= 50:
+            return bal * 0.20
+        else:
+            return 5 + (bal - 20) * 5 / 30
+
     def open_long(self, symbol: str, price: float) -> bool:
-        if self.available_margin < MARGIN_PER_TRADE:
+        margin = self._margin_for_trade()
+        if self.available_margin < margin:
             return False
         if symbol in self.open_positions:
             return False
-        vol = (MARGIN_PER_TRADE * LEVERAGE) / price
+        vol = (margin * LEVERAGE) / price
         pos = PaperPosition(
             symbol=symbol,
             side="LONG",
             entry_price=price,
-            margin=MARGIN_PER_TRADE,
+            margin=margin,
             leverage=LEVERAGE,
             volume=vol,
             open_time=time.time(),
         )
         self.open_positions[symbol] = pos
-        self.margin_used += MARGIN_PER_TRADE
+        self.margin_used += margin
         return True
 
     def open_short(self, symbol: str, price: float) -> bool:
-        if self.available_margin < MARGIN_PER_TRADE:
+        margin = self._margin_for_trade()
+        if self.available_margin < margin:
             return False
         if symbol in self.open_positions:
             return False
-        vol = (MARGIN_PER_TRADE * LEVERAGE) / price
+        vol = (margin * LEVERAGE) / price
         pos = PaperPosition(
             symbol=symbol,
             side="SHORT",
             entry_price=price,
-            margin=MARGIN_PER_TRADE,
+            margin=margin,
             leverage=LEVERAGE,
             volume=vol,
             open_time=time.time(),
         )
         self.open_positions[symbol] = pos
-        self.margin_used += MARGIN_PER_TRADE
+        self.margin_used += margin
         return True
 
     def close_position(self, symbol: str, price: float, reason: str = "convergence"):
@@ -132,9 +143,7 @@ class PaperAccount:
     def close_stale_positions(self, prices: dict[str, float]):
         now = time.time()
         for sym, pos in list(self.open_positions.items()):
-            cur = prices.get(sym)
-            if not cur:
-                continue
+            cur = prices.get(sym) or pos.entry_price
             age = now - pos.open_time
             if age > STALE_TIMEOUT:
                 self.close_position(sym, cur, f"stale {int(age)}s")
@@ -143,19 +152,20 @@ class PaperAccount:
         now = time.time()
         for sym, pos in list(self.open_positions.items()):
             cur = prices.get(sym)
-            if not cur:
-                continue
             age = now - pos.open_time
-            if pos.side == "LONG":
-                change_pct = (cur - pos.entry_price) / pos.entry_price * 100
-            else:
-                change_pct = (pos.entry_price - cur) / pos.entry_price * 100
-            if change_pct <= STOP_LOSS_PCT:
-                self.close_position(sym, cur, f"stop-loss {change_pct:.1f}%")
-            elif change_pct >= TAKE_PROFIT_PCT:
-                self.close_position(sym, cur, f"take-profit {change_pct:.1f}%")
-            elif age > MAX_HOLD_TIME:
-                self.close_position(sym, cur, f"max-hold {int(age)}s")
+            if cur:
+                if pos.side == "LONG":
+                    change_pct = (cur - pos.entry_price) / pos.entry_price * 100
+                else:
+                    change_pct = (pos.entry_price - cur) / pos.entry_price * 100
+                if change_pct <= STOP_LOSS_PCT:
+                    self.close_position(sym, cur, f"stop-loss {change_pct:.1f}%")
+                    continue
+                if change_pct >= TAKE_PROFIT_PCT:
+                    self.close_position(sym, cur, f"take-profit {change_pct:.1f}%")
+                    continue
+            if age > MAX_HOLD_TIME:
+                self.close_position(sym, cur or pos.entry_price, f"max-hold {int(age)}s")
 
     def get_unrealized_pnl(self, prices: dict[str, float]) -> float:
         total = 0.0
@@ -177,10 +187,37 @@ class PaperAccount:
             "total_trades": self.total_trades,
             "wins": self.wins,
             "losses": self.losses,
-            "trades": [asdict(t) for t in self.trade_history[-100:]],
+            "trades": [asdict(t) for t in self.trade_history[-1000:]],
         }
         with open(DATA_FILE, "w") as f:
             json.dump(data, f, indent=2, default=str)
+        self._save_csv()
+
+    def _save_csv(self):
+        csv_file = Path(DATA_FILE).parent / "paper_trades.csv"
+        import csv
+        with open(csv_file, "w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow([
+                "symbol", "side", "entry_price", "exit_price",
+                "pnl", "pnl_percent", "volume", "margin",
+                "leverage", "reason", "open_time", "close_time",
+            ])
+            for t in self.trade_history:
+                writer.writerow([
+                    t.symbol,
+                    t.side,
+                    t.entry_price,
+                    t.exit_price or "",
+                    round(t.pnl, 2) if t.pnl else "",
+                    round(t.pnl_percent, 2) if t.pnl_percent else "",
+                    t.volume,
+                    t.margin,
+                    t.leverage,
+                    t.reason,
+                    datetime.fromtimestamp(t.open_time).strftime("%Y-%m-%d %H:%M:%S") if t.open_time else "",
+                    datetime.fromtimestamp(t.close_time).strftime("%Y-%m-%d %H:%M:%S") if t.close_time else "",
+                ])
 
     def load(self):
         if not os.path.exists(DATA_FILE):

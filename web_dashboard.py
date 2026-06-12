@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, Response, FileResponse
 import uvicorn
 import requests
 
@@ -18,9 +18,10 @@ from api.mexc import (get_ticker, get_open_positions, get_account_asset,
                        calc_volume, get_max_leverage, has_api_keys,
                        is_auth_configured, MEXC_DEMO)
 import db
+from bot.paper_trading import PaperAccount, MARGIN_PER_TRADE, LEVERAGE, INITIAL_BALANCE
 
 BINANCE_API = "https://fapi.binance.com"
-POLL_INTERVAL = 2.0
+POLL_INTERVAL = 1.0
 DEV_THRESHOLD = 0.001
 CLOSE_THRESHOLD = 0.0002
 STALE_TIMEOUT = 15
@@ -79,6 +80,40 @@ def save_settings(s: dict):
 
 _trading_coins = load_trading_coins()
 _settings = load_settings()
+
+PAPER_SETTINGS_FILE = Path(__file__).parent / "paper_settings.json"
+DEFAULT_PAPER_SETTINGS = {
+    "margin_per_trade": 5.0,
+    "leverage": 50,
+    "stop_loss_pct": -5.0,
+    "take_profit_pct": 5.0,
+}
+
+
+def load_paper_settings() -> dict:
+    data = _load_json(PAPER_SETTINGS_FILE, {})
+    merged = dict(DEFAULT_PAPER_SETTINGS)
+    merged.update(data)
+    return merged
+
+
+def save_paper_settings(s: dict):
+    merged = dict(DEFAULT_PAPER_SETTINGS)
+    merged.update(s)
+    _save_json(PAPER_SETTINGS_FILE, merged)
+    _apply_paper_settings(merged)
+
+
+def _apply_paper_settings(s: dict):
+    from bot import paper_trading as pt
+    pt.MARGIN_PER_TRADE = s["margin_per_trade"]
+    pt.LEVERAGE = s["leverage"]
+    pt.STOP_LOSS_PCT = s["stop_loss_pct"]
+    pt.TAKE_PROFIT_PCT = s["take_profit_pct"]
+
+
+_paper_settings = load_paper_settings()
+_apply_paper_settings(_paper_settings)
 _daily_trades = 0
 _daily_trades_date = datetime.now(timezone.utc).date()
 
@@ -177,6 +212,32 @@ _cache = {
 }
 _updater_thread: threading.Thread | None = None
 
+_paper_account = PaperAccount()
+_paper_enabled = False
+
+MAX_TRADES_PER_SECOND = 5
+_real_trade_times: deque = deque(maxlen=MAX_TRADES_PER_SECOND)
+_paper_trade_times: deque = deque(maxlen=MAX_TRADES_PER_SECOND)
+
+
+def _calc_margin(equity: float) -> float:
+    if equity <= 20:
+        return equity * 0.25
+    elif equity >= 50:
+        return equity * 0.20
+    else:
+        return 5 + (equity - 20) * 5 / 30
+
+
+def _can_open_trade(times: deque) -> bool:
+    now = time.time()
+    while times and times[0] < now - 1:
+        times.popleft()
+    if len(times) >= MAX_TRADES_PER_SECOND:
+        return False
+    times.append(now)
+    return True
+
 
 def fetch_binance_prices(symbols: list[str]) -> dict:
     if not symbols:
@@ -263,7 +324,26 @@ def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[str], 
             age = now_ts - ot if ot else 0
             conv_ready = abs(deviation) < CLOSE_THRESHOLD
             stale_ready = ot and age > STALE_TIMEOUT
-            if conv_ready or stale_ready:
+
+            # TP/SL check
+            entry_info = _position_entry.get(coin, {})
+            entry_price = entry_info.get("entry_price")
+            side = entry_info.get("side")
+            tp_sl_reason = None
+            if entry_price and entry_price > 0 and side:
+                if side == "LONG":
+                    change_pct = (m_price - entry_price) / entry_price * 100
+                else:
+                    change_pct = (entry_price - m_price) / entry_price * 100
+                if change_pct <= -5.0:
+                    tp_sl_reason = f"stop-loss {change_pct:.1f}%"
+                elif change_pct >= 5.0:
+                    tp_sl_reason = f"take-profit {change_pct:.1f}%"
+
+            if tp_sl_reason:
+                print(f"[EXIT] {coin}: {tp_sl_reason} | MEXC={m_price} BINANCE={b_price}")
+                _do_close(coin, m_price, b_price, tp_sl_reason)
+            elif conv_ready or stale_ready:
                 reason = "convergence" if conv_ready else f"stale {age:.0f}s"
                 print(f"[EXIT] {coin}: dev={dev_pct:+.4f}% age={age:.0f}s MEXC={m_price} BINANCE={b_price} -> {reason}")
                 _do_close(coin, m_price, b_price, reason)
@@ -290,7 +370,10 @@ def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[str], 
             if _daily_trades >= max_trades:
                 print(f"[TRADE] SKIP {coin}: денний ліміт {max_trades} угод вичерпано")
                 continue
-            margin = equity * margin_fraction
+            if not _can_open_trade(_real_trade_times):
+                print(f"[TRADE] SKIP {coin}: ліміт {MAX_TRADES_PER_SECOND} угод/сек")
+                continue
+            margin = _calc_margin(equity)
             max_lev = get_max_leverage(sym)
             leverage = min(target_leverage, max_lev)
             if leverage < 1:
@@ -342,8 +425,17 @@ def _do_close(coin: str, price: float, binance_price: float, reason: str):
                 side_str = "LONG" if p.get("positionType") == 1 else "SHORT"
                 entry_price = float(p.get("holdAvgPrice", 0))
                 volume = float(p.get("holdVol", 0))
-                pnl = float(p.get("unrealized", 0))
-                pnl_percent = ((price - entry_price) / entry_price * 100) if side_str == "LONG" else ((entry_price - price) / entry_price * 100)
+                if entry_price and volume:
+                    from api.mexc import get_contract_size
+                    cs = get_contract_size(p["symbol"])["contractSize"]
+                    if side_str == "LONG":
+                        pnl = volume * cs * (price - entry_price)
+                    else:
+                        pnl = volume * cs * (entry_price - price)
+                    pnl_percent = pnl / (volume * cs * entry_price) * 100
+                else:
+                    pnl = 0.0
+                    pnl_percent = 0.0
                 opened_ts = _position_open_time.get(coin, 0)
 
                 close_resp = close_position(
@@ -382,6 +474,7 @@ def _do_close(coin: str, price: float, binance_price: float, reason: str):
                         entry_binance_price=e_binance,
                         exit_binance_price=binance_price,
                     )
+                    _write_real_trades_csv()
                 else:
                     msg = close_resp.get('msg', close_resp.get('message', 'невідома помилка'))
                     print(f"[TRADE] CLOSE FAIL {coin} — {reason} | {msg} | код={close_resp.get('code', '?')}")
@@ -390,6 +483,112 @@ def _do_close(coin: str, price: float, binance_price: float, reason: str):
             print(f"[TRADE] CLOSE SKIP {coin} — {reason}: позицію не знайдено серед відкритих")
     except Exception as e:
         print(f"[TRADE] CLOSE ERROR {coin} — {reason} | exception: {e}")
+
+
+def _close_all_real_positions():
+    try:
+        raw = get_open_positions()
+        if not (raw.get("success") and raw.get("data")):
+            return
+        closed = 0
+        for p in raw["data"]:
+            if float(p.get("holdVol", 0)) <= 0:
+                continue
+            sym = p["symbol"].replace("_USDT", "")
+            close_side = 4 if p.get("positionType") == 1 else 2
+            price = float(p.get("markPrice", 0))
+            resp = close_position(
+                symbol=p["symbol"],
+                side=close_side,
+                vol=float(p["holdVol"]),
+                price=price,
+                position_id=p["positionId"],
+            )
+            if resp.get("success"):
+                closed += 1
+                print(f"[STOP] Закрито {sym} при зупинці")
+            else:
+                print(f"[STOP] Помилка закриття {sym}: {resp.get('msg', resp.get('message', '?'))}")
+        if closed:
+            print(f"[STOP] Всього закрито реальних позицій: {closed}")
+    except Exception as e:
+        print(f"[STOP] Помилка закриття реальних позицій: {e}")
+
+
+def _close_all_paper_positions(reason="bot stopped"):
+    if not _paper_account.open_positions:
+        return
+    prices = _paper_account._last_mexc_prices
+    for sym in list(_paper_account.open_positions.keys()):
+        price = prices.get(sym) or _paper_account.open_positions[sym].entry_price
+        _paper_account.close_position(sym, price, reason)
+        print(f"[PAPER] Закрито {sym} при зупинці ({reason})")
+    _paper_account.save()
+
+
+_REAL_CSV = Path(__file__).parent / "real_trades.csv"
+
+
+def _write_real_trades_csv():
+    import csv
+    trades = db.get_trade_history(limit=10000)
+    if not trades:
+        return
+    with open(_REAL_CSV, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow([
+            "symbol", "side", "entry_price", "exit_price", "volume",
+            "pnl", "pnl_percent", "reason", "entry_binance_price",
+            "exit_binance_price", "opened_at", "closed_at",
+        ])
+        for t in trades:
+            w.writerow([
+                t["symbol"], t["side"], t["entry_price"], t["exit_price"],
+                t["volume"], t["pnl"], t["pnl_percent"], t["reason"],
+                t.get("entry_binance_price", ""), t.get("exit_binance_price", ""),
+                t.get("opened_at", ""), t.get("closed_at", ""),
+            ])
+
+
+def paper_run_trading(mexc_prices, binance_prices, coins):
+    global _paper_account
+    account = _paper_account
+
+    account.update_prices(mexc_prices)
+    account.close_stale_positions(mexc_prices)
+    account.close_tp_sl(mexc_prices)
+
+    # Convergence close
+    for coin in list(account.open_positions.keys()):
+        b = binance_prices.get(f"{_canonical(coin)}USDT")
+        m = mexc_prices.get(coin)
+        if not b or not m:
+            continue
+        dev = abs((b - m) / m)
+        if dev < CLOSE_THRESHOLD:
+            print(f"[PAPER] CLOSE {coin} — convergence | dev={dev*100:.4f}%")
+            account.close_position(coin, m, "convergence")
+
+    # New entries
+    for coin in coins:
+        if _trading_coins and coin.upper() not in _trading_coins and _canonical(coin).upper() not in _trading_coins:
+            continue
+        b = binance_prices.get(f"{_canonical(coin)}USDT")
+        m = mexc_prices.get(coin)
+        if not b or not m:
+            continue
+        if coin in account.open_positions:
+            continue
+        if not _can_open_trade(_paper_trade_times):
+            continue
+
+        deviation = (b - m) / m
+        if deviation >= DEV_THRESHOLD:
+            account.open_long(coin, m)
+            print(f"[PAPER] ENTER LONG {coin} | dev={deviation*100:+.4f}% | MEXC={m}")
+        elif deviation <= -DEV_THRESHOLD:
+            account.open_short(coin, m)
+            print(f"[PAPER] ENTER SHORT {coin} | dev={deviation*100:+.4f}% | MEXC={m}")
 
 
 def update_cache():
@@ -572,6 +771,10 @@ def update_cache():
                         print(l)
                 run_trading(mexc_prices, binance_prices, coins, pos_set, account)
 
+            # ── paper trading ────────────────────────────────────────────
+            if _paper_enabled:
+                paper_run_trading(mexc_prices, binance_prices, coins)
+
             # ── publish cache ────────────────────────────────────────────
             _cache = {
                 "bot_status": "running" if bot_running else "stopped",
@@ -588,6 +791,50 @@ def update_cache():
                 "daily_trades": _daily_trades,
                 "settings": _settings,
                 "updated_at": datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
+                "paper": {
+                    "enabled": _paper_enabled,
+                    "balance": round(_paper_account.balance, 2),
+                    "equity": round(_paper_account.equity, 2),
+                    "margin_used": round(_paper_account.margin_used, 2),
+                    "available_margin": round(_paper_account.available_margin, 2),
+                    "total_trades": _paper_account.total_trades,
+                    "wins": _paper_account.wins,
+                    "losses": _paper_account.losses,
+                    "winrate": round((_paper_account.wins / _paper_account.total_trades * 100), 1) if _paper_account.total_trades else 0,
+                    "initial_balance": INITIAL_BALANCE,
+                    "settings": _paper_settings,
+                    "positions": [
+                        {
+                            "symbol": sym,
+                            "side": pos.side,
+                            "entry_price": round(pos.entry_price, 4),
+                            "current_price": round(mexc_prices.get(sym, 0), 4),
+                            "pnl": round((pos.margin * pos.leverage * ((mexc_prices.get(sym, 0) - pos.entry_price) / pos.entry_price)) if pos.side == "LONG" and pos.entry_price else (pos.margin * pos.leverage * ((pos.entry_price - mexc_prices.get(sym, 0)) / pos.entry_price)) if pos.entry_price else 0, 2),
+                            "pnl_percent": round(((mexc_prices.get(sym, 0) - pos.entry_price) / pos.entry_price * 100) if pos.side == "LONG" and pos.entry_price else ((pos.entry_price - mexc_prices.get(sym, 0)) / pos.entry_price * 100) if pos.entry_price else 0, 2),
+                            "open_time": datetime.fromtimestamp(pos.open_time).strftime("%Y-%m-%d %H:%M:%S"),
+                            "age": round(time.time() - pos.open_time),
+                            "margin": pos.margin,
+                            "leverage": pos.leverage,
+                        }
+                        for sym, pos in _paper_account.open_positions.items()
+                    ],
+                    "trade_history": [
+                        {
+                            "symbol": t.symbol,
+                            "side": t.side,
+                            "entry_price": round(t.entry_price, 4),
+                            "exit_price": round(t.exit_price, 4) if t.exit_price else None,
+                            "pnl": round(t.pnl, 2) if t.pnl else 0,
+                            "pnl_percent": round(t.pnl_percent, 2) if t.pnl_percent else 0,
+                            "reason": t.reason,
+                            "open_time": datetime.fromtimestamp(t.open_time).strftime("%Y-%m-%d %H:%M:%S"),
+                            "close_time": datetime.fromtimestamp(t.close_time).strftime("%Y-%m-%d %H:%M:%S") if t.close_time else "",
+                            "margin": t.margin,
+                            "leverage": t.leverage,
+                        }
+                        for t in reversed(_paper_account.trade_history[-100:])
+                    ],
+                },
             }
 
             elapsed = time.time() - t0
@@ -601,6 +848,14 @@ app = FastAPI(title="CryptoBot v2.0")
 
 _HERE = Path(__file__).parent
 _LIVE_HTML = (_HERE / "templates" / "live_dashboard.html").read_text(encoding="utf-8")
+
+
+@app.on_event("shutdown")
+def shutdown_cleanup():
+    if _paper_account.open_positions:
+        _close_all_paper_positions("app shutdown")
+    _paper_account.save()
+    print("[DASHBOARD] Paper позиції закрито при вимкненні")
 
 
 @app.on_event("startup")
@@ -642,7 +897,8 @@ async def emergency_stop():
     _leverage_setup_done = False
     _cache["trading"] = False
     _cache["bot_status"] = "stopped"
-    return JSONResponse({"success": True, "message": "Торгівлю зупинено"})
+    _close_all_real_positions()
+    return JSONResponse({"success": True, "message": "Торгівлю зупинено, всі позиції закрито"})
 
 
 @app.post("/api/trading/start")
@@ -667,8 +923,9 @@ async def trading_stop():
     _leverage_setup_done = False
     _cache["trading"] = False
     _cache["bot_status"] = "stopped"
+    _close_all_real_positions()
     print("[DASHBOARD] Торгівлю зупинено з дашборду")
-    return JSONResponse({"success": True, "message": "Торгівлю зупинено"})
+    return JSONResponse({"success": True, "message": "Торгівлю зупинено, всі позиції закрито"})
 
 
 CLOSE_THRESHOLD_PCT = 0.02
@@ -781,6 +1038,114 @@ async def api_set_settings(req: Request):
     save_settings(merged)
     print(f"[CONFIG] Налаштування оновлено")
     return JSONResponse({"success": True, "settings": _settings})
+
+
+@app.get("/api/paper/settings")
+async def api_get_paper_settings():
+    return JSONResponse(_paper_settings)
+
+
+@app.post("/api/paper/settings")
+async def api_set_paper_settings(req: Request):
+    global _paper_settings
+    body = await req.json()
+    merged = dict(DEFAULT_PAPER_SETTINGS)
+    merged.update(body)
+    _paper_settings = merged
+    save_paper_settings(merged)
+    print(f"[PAPER] Налаштування оновлено")
+    return JSONResponse({"success": True, "settings": _paper_settings})
+
+
+@app.post("/api/paper/start")
+async def paper_start():
+    global _paper_enabled, _paper_account
+    _paper_enabled = True
+    print("[PAPER] Paper bot запущено з дашборду")
+    return JSONResponse({"success": True, "message": "Paper bot запущено"})
+
+
+@app.post("/api/paper/stop")
+async def paper_stop():
+    global _paper_enabled
+    _paper_enabled = False
+    _close_all_paper_positions("bot stopped")
+    print("[PAPER] Paper bot зупинено з дашборду, всі позиції закрито")
+    return JSONResponse({"success": True, "message": "Paper bot зупинено, всі позиції закрито"})
+
+
+@app.post("/api/paper/reset")
+async def paper_reset():
+    global _paper_account, _paper_enabled
+    _paper_enabled = False
+    csv_path = Path(__file__).parent / "paper_trades.csv"
+    if csv_path.exists():
+        csv_path.unlink()
+    import os
+    from bot.paper_trading import DATA_FILE
+    if os.path.exists(DATA_FILE):
+        os.remove(DATA_FILE)
+    _paper_account = PaperAccount()
+    _cache["paper"] = {
+        "enabled": False,
+        "balance": INITIAL_BALANCE,
+        "equity": INITIAL_BALANCE,
+        "margin_used": 0.0,
+        "available_margin": INITIAL_BALANCE,
+        "total_trades": 0,
+        "wins": 0,
+        "losses": 0,
+        "winrate": 0,
+        "initial_balance": INITIAL_BALANCE,
+        "positions": [],
+        "trade_history": [],
+    }
+    print("[PAPER] Paper account скинуто")
+    return JSONResponse({"success": True, "message": "Paper account скинуто"})
+
+
+@app.get("/api/paper/trades/csv")
+async def paper_trades_csv():
+    import csv, io
+    output = io.StringIO()
+    w = csv.writer(output)
+    w.writerow([
+        "symbol", "side", "entry_price", "exit_price",
+        "pnl", "pnl_percent", "volume", "margin",
+        "leverage", "reason", "open_time", "close_time",
+    ])
+    for t in _paper_account.trade_history:
+        w.writerow([
+            t.symbol, t.side, t.entry_price, t.exit_price or "",
+            round(t.pnl, 2) if t.pnl else "", round(t.pnl_percent, 2) if t.pnl_percent else "",
+            t.volume, t.margin, t.leverage, t.reason,
+            datetime.fromtimestamp(t.open_time).strftime("%Y-%m-%d %H:%M:%S") if t.open_time else "",
+            datetime.fromtimestamp(t.close_time).strftime("%Y-%m-%d %H:%M:%S") if t.close_time else "",
+        ])
+    return Response(output.getvalue(), media_type="text/csv",
+                    headers={"Content-Disposition": "attachment; filename=paper_trades.csv"})
+
+
+@app.get("/api/trades/csv")
+async def real_trades_csv():
+    import csv, io
+    trades = db.get_trade_history(limit=10000)
+    output = io.StringIO()
+    w = csv.writer(output)
+    w.writerow([
+        "symbol", "side", "entry_price", "exit_price", "volume",
+        "pnl", "pnl_percent", "reason", "entry_binance_price",
+        "exit_binance_price", "opened_at", "closed_at",
+    ])
+    for t in trades:
+        w.writerow([
+            t["symbol"], t["side"], t["entry_price"], t["exit_price"],
+            t["volume"], t["pnl"], t["pnl_percent"], t["reason"],
+            t.get("entry_binance_price", ""), t.get("exit_binance_price", ""),
+            t.get("opened_at", ""), t.get("closed_at", ""),
+        ])
+    return Response(output.getvalue(), media_type="text/csv",
+                    headers={"Content-Disposition": "attachment; filename=real_trades.csv"})
 
 
 if __name__ == "__main__":

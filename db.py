@@ -89,7 +89,7 @@ def save_trade(symbol: str, side: str, entry_price: float, exit_price: float,
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         """, (
             symbol, side, entry_price, exit_price, volume,
-            round(pnl, 2), round(pnl_percent, 2),
+            pnl, pnl_percent,
             reason, datetime.fromtimestamp(opened_at) if opened_at else None,
             entry_binance_price, exit_binance_price,
         ))
