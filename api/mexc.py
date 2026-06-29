@@ -140,6 +140,10 @@ def get_open_positions(symbol: str | None = None):
     return _private_get("/private/position/open_positions", params)
 
 
+def get_order_info(order_id: str | int):
+    return _private_get(f"/private/order/get/{order_id}")
+
+
 def submit_order(symbol: str, side: int, vol: float, price: float,
                  order_type: int = 5, open_type: int = 1,
                  leverage: int | None = None, external_oid: str | None = None,

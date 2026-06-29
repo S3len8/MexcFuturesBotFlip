@@ -15,7 +15,7 @@ from api.mexc import (get_ticker, get_open_positions, get_account_asset,
                        get_zero_fee_symbols, get_orderbook_summary,
                        get_all_tickers,
                        close_position, submit_order, set_leverage,
-                       calc_volume, get_max_leverage,
+                       calc_volume, get_max_leverage, get_order_info,
                        is_auth_configured, MEXC_DEMO)
 import db
 from bot.paper_trading import PaperAccount, MARGIN_PER_TRADE, LEVERAGE, INITIAL_BALANCE
@@ -30,7 +30,7 @@ ENTRY_THRESHOLDS = {
 }
 DEFAULT_ENTRY_THRESHOLD = 0.001  # 0.1% для остальных монет
 CLOSE_THRESHOLD = 0.0002
-STALE_TIMEOUT = 60
+STALE_TIMEOUT = 180
 MAX_SPREAD_PCT = 0.5
 SPREAD_REFRESH_INTERVAL = 10
 SIGNAL_COOLDOWN = 11  # секунд между сигналами по одной монете
@@ -67,8 +67,9 @@ def save_trading_coins(coins: list[str]):
 
 DEFAULT_SETTINGS = {
     "margin_fraction": 0.25,
-    "target_leverage": 0,  # 0 = auto: макс. доступне (до 50x)
-    "max_trades_per_day": 100,
+    "target_leverage": 50,
+    "max_trades_per_day": 5000,
+    "fee_kill_switch": True,
 }
 
 
@@ -218,6 +219,7 @@ _cache = {
     "wins": 0,
     "coins": [],
     "mexc_prices": {},
+    "fee_kill": {"triggered": False, "reason": ""},
     "updated_at": "",
 }
 _updater_thread: threading.Thread | None = None
@@ -229,6 +231,8 @@ MAX_TRADES_PER_SECOND = 5
 _real_trade_times: deque = deque(maxlen=MAX_TRADES_PER_SECOND)
 _paper_trade_times: deque = deque(maxlen=MAX_TRADES_PER_SECOND)
 _last_signal_time: dict[str, float] = {}
+_fee_kill_triggered = False
+_fee_kill_reason = ""
 
 
 def _calc_margin(equity: float) -> float:
@@ -248,6 +252,81 @@ def _can_open_trade(times: deque) -> bool:
         return False
     times.append(now)
     return True
+
+
+FEE_FIELD_NAMES = {
+    "fee", "fees", "commission", "commissions",
+    "makerfee", "takerfee", "totalfee",
+    "makerfeerate", "takerfeerate",
+}
+
+
+def _as_float(value) -> float:
+    try:
+        return float(str(value).replace(",", "."))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _extract_fee_amount(payload) -> float:
+    total = 0.0
+    if isinstance(payload, dict):
+        for key, value in payload.items():
+            normalized = key.replace("_", "").replace("-", "").lower()
+            if normalized in FEE_FIELD_NAMES and not normalized.endswith("rate"):
+                total += abs(_as_float(value))
+            elif isinstance(value, (dict, list)):
+                total += _extract_fee_amount(value)
+    elif isinstance(payload, list):
+        for item in payload:
+            total += _extract_fee_amount(item)
+    return total
+
+
+def _order_id_from_response(resp: dict):
+    data = resp.get("data") if isinstance(resp, dict) else None
+    if isinstance(data, (str, int)):
+        return data
+    if isinstance(data, dict):
+        for key in ("orderId", "order_id", "id"):
+            if data.get(key):
+                return data[key]
+    return None
+
+
+def _fee_from_order_response(resp: dict) -> float:
+    fee = _extract_fee_amount(resp)
+    if fee > 0:
+        return fee
+    order_id = _order_id_from_response(resp)
+    if not order_id:
+        return 0.0
+    for _ in range(3):
+        try:
+            info = get_order_info(order_id)
+            fee = _extract_fee_amount(info)
+            if fee > 0:
+                return fee
+        except Exception as e:
+            print(f"[FEE] Order fee check failed for {order_id}: {e}")
+            return 0.0
+        time.sleep(0.4)
+    return 0.0
+
+
+def _trigger_fee_kill(reason: str, close_positions: bool = True):
+    global _trading_enabled, _fee_kill_triggered, _fee_kill_reason
+    if _fee_kill_triggered:
+        return
+    _fee_kill_triggered = True
+    _fee_kill_reason = reason
+    _trading_enabled = False
+    _cache["trading"] = False
+    _cache["bot_status"] = "stopped"
+    _cache["fee_kill"] = {"triggered": True, "reason": reason}
+    print(f"[FEE-KILL] {reason}. Live trading stopped.")
+    if close_positions:
+        _close_all_real_positions()
 
 
 def fetch_binance_prices(symbols: list[str]) -> dict:
@@ -305,6 +384,8 @@ def fetch_mexc_prices(symbols: list[str]) -> dict:
 
 def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[str], account: dict):
     global _trade_stats, _position_open_time, _spreads, _daily_trades, _daily_trades_date
+    if _fee_kill_triggered:
+        return
     now_ts = time.time()
 
     # Daily trade limit
@@ -387,6 +468,8 @@ def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[str], 
             if _daily_trades >= max_trades:
                 print(f"[TRADE] SKIP {coin}: денний ліміт {max_trades} угод вичерпано")
                 continue
+            if _fee_kill_triggered:
+                continue
             if not _can_open_trade(_real_trade_times):
                 print(f"[TRADE] SKIP {coin}: ліміт {MAX_TRADES_PER_SECOND} угод/сек")
                 continue
@@ -405,16 +488,21 @@ def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[str], 
                 label = "LONG" if deviation > 0 else "SHORT"
                 resp = submit_order(sym, side, vol, m_price, order_type=4, leverage=leverage)
                 if resp.get("success"):
+                    entry_fee = _fee_from_order_response(resp)
                     _position_entry[coin] = {
                         "entry_price": m_price,
                         "entry_binance": b_price,
                         "opened_at": time.time(),
                         "side": label,
+                        "entry_fee": entry_fee,
                     }
                     _position_open_time[coin] = time.time()
                     _daily_trades += 1
                     print(f"[ENTER] {label} {coin} | dev={dev_pct:+.4f}% | MEXC={m_price:.4f} BINANCE={b_price:.4f} "
                           f"| margin=${margin:.2f} lev={leverage}x vol={vol}")
+                    if _settings.get("fee_kill_switch", True) and entry_fee > 0:
+                        _trigger_fee_kill(f"Non-zero entry fee detected on {coin}: {entry_fee}", close_positions=True)
+                        return
                 else:
                     msg = resp.get('msg', resp.get('message', 'невідома помилка'))
                     print(f"[TRADE] FAIL {label} {coin} | {msg} | код={resp.get('code', '?')} | vol={vol} price={m_price}")
@@ -467,6 +555,7 @@ def _do_close(coin: str, price: float, binance_price: float, reason: str):
                 )
 
                 if close_resp.get("success"):
+                    exit_fee = _fee_from_order_response(close_resp)
                     _trade_stats["total"] += 1
                     if pnl >= 0:
                         _trade_stats["wins"] += 1
@@ -475,6 +564,7 @@ def _do_close(coin: str, price: float, binance_price: float, reason: str):
                     time_held = time.time() - opened_ts if opened_ts else 0
                     entry_info = _position_entry.pop(coin, {})
                     e_binance = entry_info.get("entry_binance") or 0
+                    entry_fee = entry_info.get("entry_fee") or 0.0
                     print(f"[EXIT] CLOSE {side_str} {coin} | {reason} | "
                           f"MEXC: {entry_price:.4f} -> {price:.4f} | "
                           f"BINANCE: {e_binance:.4f} -> {binance_price:.4f} | "
@@ -493,8 +583,13 @@ def _do_close(coin: str, price: float, binance_price: float, reason: str):
                         opened_at=opened_ts,
                         entry_binance_price=e_binance,
                         exit_binance_price=binance_price,
+                        entry_fee=entry_fee,
+                        exit_fee=exit_fee,
                     )
                     _write_real_trades_csv()
+                    total_fee = entry_fee + exit_fee
+                    if _settings.get("fee_kill_switch", True) and total_fee > 0:
+                        _trigger_fee_kill(f"Non-zero fee detected on {coin}: {total_fee}", close_positions=True)
                 else:
                     msg = close_resp.get('msg', close_resp.get('message', 'невідома помилка'))
                     print(f"[TRADE] CLOSE FAIL {coin} — {reason} | {msg} | код={close_resp.get('code', '?')}")
@@ -559,13 +654,15 @@ def _write_real_trades_csv():
         w.writerow([
             "symbol", "side", "entry_price", "exit_price", "volume",
             "pnl", "pnl_percent", "reason", "entry_binance_price",
-            "exit_binance_price", "opened_at", "closed_at",
+            "exit_binance_price", "entry_fee", "exit_fee", "total_fee",
+            "opened_at", "closed_at",
         ])
         for t in trades:
             w.writerow([
                 t["symbol"], t["side"], t["entry_price"], t["exit_price"],
                 t["volume"], t["pnl"], t["pnl_percent"], t["reason"],
                 t.get("entry_binance_price", ""), t.get("exit_binance_price", ""),
+                t.get("entry_fee", 0), t.get("exit_fee", 0), t.get("total_fee", 0),
                 t.get("opened_at", ""), t.get("closed_at", ""),
             ])
 
@@ -811,6 +908,7 @@ def update_cache():
                 "trading_coins": _trading_coins,
                 "daily_trades": _daily_trades,
                 "settings": _settings,
+                "fee_kill": {"triggered": _fee_kill_triggered, "reason": _fee_kill_reason},
                 "updated_at": datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
                 "paper": {
                     "enabled": _paper_enabled,
@@ -925,6 +1023,8 @@ async def emergency_stop():
 @app.post("/api/trading/start")
 async def trading_start():
     global _trading_enabled
+    if _fee_kill_triggered:
+        return JSONResponse({"success": False, "error": f"Fee kill-switch спрацював: {_fee_kill_reason}"})
     if not is_auth_configured():
         print("[DASHBOARD] Торгівлю не запущено — WEB_TOKEN не налаштовано")
         return JSONResponse({"success": False, "error": "WEB_TOKEN не налаштований. Перевір .env"})
@@ -1156,13 +1256,15 @@ async def real_trades_csv():
     w.writerow([
         "symbol", "side", "entry_price", "exit_price", "volume",
         "pnl", "pnl_percent", "reason", "entry_binance_price",
-        "exit_binance_price", "opened_at", "closed_at",
+        "exit_binance_price", "entry_fee", "exit_fee", "total_fee",
+        "opened_at", "closed_at",
     ])
     for t in trades:
         w.writerow([
             t["symbol"], t["side"], t["entry_price"], t["exit_price"],
             t["volume"], t["pnl"], t["pnl_percent"], t["reason"],
             t.get("entry_binance_price", ""), t.get("exit_binance_price", ""),
+            t.get("entry_fee", 0), t.get("exit_fee", 0), t.get("total_fee", 0),
             t.get("opened_at", ""), t.get("closed_at", ""),
         ])
     return Response(output.getvalue(), media_type="text/csv",

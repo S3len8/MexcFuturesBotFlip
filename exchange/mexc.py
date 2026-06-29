@@ -19,6 +19,7 @@ from api.mexc import (  # noqa: F401
     get_contract_size,
     get_depth,
     get_max_leverage,
+    get_order_info,
     get_open_positions,
     get_orderbook_summary,
     get_ticker,
