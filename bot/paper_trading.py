@@ -11,8 +11,8 @@ DATA_FILE = str(Path(__file__).parent.parent / "paper_trades.json")
 INITIAL_BALANCE = 20.0
 MARGIN_PER_TRADE = 5.0
 LEVERAGE = 50
-STALE_TIMEOUT = 15       # close if position held > 15s without convergence
-MAX_HOLD_TIME = 15       # hard max position lifetime
+STALE_TIMEOUT = 60       # close if position held > 60s without convergence
+MAX_HOLD_TIME = 60       # hard max position lifetime (97% сделок ≤ 60s)
 STOP_LOSS_PCT = -5.0     # close if P&L drops below this %
 TAKE_PROFIT_PCT = 5.0    # close if P&L exceeds this %
 

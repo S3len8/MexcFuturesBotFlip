@@ -1,108 +1,86 @@
-import asyncio
-import httpx
+"""
+Manual MEXC WEB_TOKEN order-flow check.
+
+This script is intentionally gated. It will not place an order unless
+--place-order is provided. WEB_TOKEN is loaded from .env by api.mexc.
+"""
+
+import argparse
 import time
 
-# ----------------- НАЛАШТУВАННЯ -----------------
-WEB_TOKEN = "WEB546a069e235b5df027ef50d0803c567b23c4cdc447993cb605c2b456169893ef"
-SYMBOL = "ADA_USDT"  # На ф'ючерсах MEXC пари зазвичай пишуться через підкреслення
-LEVERAGE = 10  # Яке плече встановити (наприклад, 10х)
-VOL = 10  # Кількість контрактів (контрактна вартість ADA)
-# ------------------------------------------------
-
-# Базові заголовки для імітації браузера
-HEADERS = {
-    "Authorization": WEB_TOKEN,
-    "Content-Type": "application/json",
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-    "X-MEXC-SOURCE": "WEB"
-}
-
-BASE_URL = "https://contract.mexc.com/api/v1/private"
+from api.mexc import (
+    WEB_TOKEN,
+    get_open_positions,
+    set_leverage,
+    submit_order,
+    close_position,
+)
 
 
-async def set_leverage(client: httpx.AsyncClient):
-    """Крок 1: Налаштування кредитного плеча"""
-    url = f"{BASE_URL}/position/change_leverage"
-    payload = {
-        "symbol": SYMBOL,
-        "leverage": LEVERAGE,
-        "openType": 1  # 1 - ізольована маржа, 2 - кросс (може відрізнятися в API)
-    }
-
-    print(f"⚙️ Встановлюємо плече {LEVERAGE}x для {SYMBOL}...")
-    response = await client.post(url, json=payload, headers=HEADERS)
-
-    if response.status_code == 200 and response.json().get("success", False):
-        print("✅ Плече успішно змінено!")
-    else:
-        print(f"⚠️ Не вдалося змінити плече (можливо, воно вже встановлено). Відповідь: {response.text}")
-
-
-async def open_position(client: httpx.AsyncClient):
-    """Крок 2: Відкриття позиції (Ринковий ордер на покупку / Long)"""
-    url = f"{BASE_URL}/order/submit"
-    payload = {
-        "symbol": SYMBOL,
-        "price": 0,  # 0 означає ринковий ордер (Market)
-        "vol": VOL,  # Об'єм в контрактах
-        "side": 1,  # 1 - Open Long (відкрити лонг), 2 - Open Short
-        "type": 5,  # 5 - зазвичай означає ринковий тип ордера (Market)
-        "leverage": LEVERAGE
-    }
-
-    print(f"🚀 Відкриваємо позицію LONG по {SYMBOL} (Ринковий ордер)...")
-    response = await client.post(url, json=payload, headers=HEADERS)
-    res_json = response.json()
-
-    if response.status_code == 200 and res_json.get("success", False):
-        order_id = res_json.get("data")
-        print(f"✅ Позицію відкрито! ID Ордера: {order_id}")
-        return order_id
-    else:
-        print(f"❌ Помилка відкриття позиції: {response.text}")
+def find_position_id(symbol: str, position_type: int):
+    positions = get_open_positions(symbol)
+    if not positions.get("success"):
         return None
+    for item in positions.get("data", []):
+        if item.get("symbol") != symbol:
+            continue
+        if item.get("positionType") != position_type:
+            continue
+        if float(item.get("holdVol", 0)) > 0:
+            return item.get("positionId")
+    return None
 
 
-async def close_position(client: httpx.AsyncClient):
-    """Крок 3: Закриття позиції (Ринковий ордер на продаж / Close Long)"""
-    url = f"{BASE_URL}/order/submit"
-    payload = {
-        "symbol": SYMBOL,
-        "price": 0,
-        "vol": VOL,
-        "side": 3,  # 3 - Close Long (закрити лонг), 4 - Close Short
-        "type": 5,
-        "leverage": LEVERAGE
-    }
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--place-order", action="store_true")
+    parser.add_argument("--symbol", default="ADA_USDT")
+    parser.add_argument("--leverage", type=int, default=10)
+    parser.add_argument("--vol", type=float, default=10)
+    parser.add_argument("--hold-seconds", type=int, default=15)
+    args = parser.parse_args()
 
-    print(f"🛑 Закриваємо позицію по {SYMBOL} (Ринковий ордер)...")
-    response = await client.post(url, json=payload, headers=HEADERS)
+    print(f"WEB_TOKEN configured={bool(WEB_TOKEN)}")
+    print(f"symbol={args.symbol}, leverage={args.leverage}, vol={args.vol}")
 
-    if response.status_code == 200 and response.json().get("success", False):
-        print("✅ Позицію успішно закрито!")
-    else:
-        print(f"❌ Помилка закриття позиції: {response.text}")
+    if not args.place_order:
+        print("No order submitted. Pass --place-order to run the live order-flow check.")
+        return
 
+    print(f"Setting leverage {args.leverage}x for {args.symbol}")
+    leverage_result = set_leverage(args.symbol, args.leverage, position_type=1)
+    print(f"set_leverage: {leverage_result}")
 
-async def main():
-    # Використовуємо один клієнт для швидкості та збереження з'єднання (Keep-Alive)
-    async with httpx.AsyncClient(timeout=5.0) as client:
-        # 1. Зміна плеча
-        await set_leverage(client)
+    print(f"Opening LONG {args.symbol}")
+    order_result = submit_order(
+        args.symbol,
+        side=1,
+        vol=args.vol,
+        price=0,
+        order_type=5,
+        leverage=args.leverage,
+    )
+    print(f"open_order: {order_result}")
 
-        # 2. Відкриття
-        order_id = await open_position(client)
+    if not order_result.get("success"):
+        print("Open order failed; stopping before close step.")
+        return
 
-        if order_id:
-            # 3. Очікування 15 секунд
-            print("⏱️ Очікуємо 15 секунд перед закриттям...")
-            await asyncio.sleep(15)
+    print(f"Waiting {args.hold_seconds} seconds before close")
+    time.sleep(args.hold_seconds)
 
-            # 4. Закриття
-            await close_position(client)
-        else:
-            print("🔕 Процес перервано, оскільки ордер не був відкритий.")
+    position_id = find_position_id(args.symbol, position_type=1)
+    print(f"Closing LONG {args.symbol}")
+    close_result = close_position(
+        args.symbol,
+        side=4,
+        vol=args.vol,
+        price=0,
+        position_id=position_id,
+        order_type=5,
+    )
+    print(f"close_order: {close_result}")
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()

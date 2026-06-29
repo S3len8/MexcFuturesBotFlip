@@ -11,7 +11,13 @@ from trading.paper import PaperAccount, MARGIN_PER_TRADE, LEVERAGE, INITIAL_BALA
 load_dotenv()
 
 BINANCE_API = "https://fapi.binance.com"
-DEV_THRESHOLD = 0.001
+ENTRY_THRESHOLDS = {
+    "TON": 0.0003,
+    "ASTR": 0.0003,
+    "TAO": 0.0005,
+    "BCH": 0.0005,
+}
+DEFAULT_ENTRY_THRESHOLD = 0.001
 POLL_INTERVAL = 1.5
 CLOSE_THRESHOLD = 0.0002
 
@@ -56,7 +62,7 @@ def render_dashboard(mexc_prices: dict, binance_prices: dict):
           f"Losses: {account.losses}  |  "
           f"Winrate: {(account.wins/account.total_trades*100) if account.total_trades else 0:.1f}%")
     print(f"  Config: ${MARGIN_PER_TRADE} margin | {LEVERAGE}x leverage | "
-          f"{DEV_THRESHOLD*100}% threshold")
+          f"пороги: TON/ASTER=0.03% TAO/BCH=0.05% інші=0.1%")
     print(f"{'='*70}")
     print(f"  {'Symbol':<8} {'Binance':<12} {'MEXC':<12} {'Dev%':<8} {'Pos':<8}")
     print(f"  {'-'*48}")
@@ -123,10 +129,11 @@ def check_and_open_positions(mexc_prices: dict, binance_prices: dict):
         if account.available_margin < MARGIN_PER_TRADE:
             continue
 
+        threshold = ENTRY_THRESHOLDS.get(coin.upper(), DEFAULT_ENTRY_THRESHOLD)
         deviation = (b - m) / m
-        if deviation >= DEV_THRESHOLD:
+        if deviation >= threshold:
             account.open_long(coin, m)
-        elif deviation <= -DEV_THRESHOLD:
+        elif deviation <= -threshold:
             account.open_short(coin, m)
 
 
@@ -136,7 +143,7 @@ def run():
     print(f"  Starting balance: ${INITIAL_BALANCE}")
     print(f"  Margin per trade: ${MARGIN_PER_TRADE}")
     print(f"  Leverage: {LEVERAGE}x")
-    print(f"  Threshold: {DEV_THRESHOLD*100}%")
+    print(f"  Thresholds: TON/ASTER=0.03% TAO/BCH=0.05% інші=0.1%")
     print(f"  Close threshold: {CLOSE_THRESHOLD*100}%")
     print(f"  Coins: {len(COINS)}")
     print(f"{'='*70}")

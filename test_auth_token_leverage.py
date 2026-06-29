@@ -1,54 +1,79 @@
 """
-Тест: перевірка роботи api/mexc.py з WEB токеном + куками браузера.
-Не потребує API ключів.
+Safe smoke check for the MEXC futures WEB_TOKEN integration.
+
+By default this script does not change leverage and does not submit orders.
+Use --live-leverage only when you intentionally want to call the leverage
+endpoint on the configured account.
 """
 
+import argparse
 import json
+
 from api.mexc import (
-    get_ticker, get_open_positions, get_account_asset,
-    set_leverage, submit_order, get_contract_info, get_depth,
-    get_all_tickers, get_zero_fee_symbols, MEXC_DEMO,
+    MEXC_DEMO,
+    WEB_TOKEN,
+    MexcAuthError,
+    get_account_asset,
+    get_all_tickers,
+    get_contract_info,
+    get_depth,
+    get_open_positions,
+    get_ticker,
+    get_zero_fee_symbols,
+    set_leverage,
 )
 
 SYMBOL = "BTC_USDT"
 
-print(f"MEXC_DEMO={MEXC_DEMO}")
-print()
 
-# 1. Тікер
-t = get_ticker(SYMBOL)
-print(f"[ticker] BTC price: {t.get('data', {}).get('lastPrice', '?')}")
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--live-leverage", action="store_true")
+    parser.add_argument("--symbol", default=SYMBOL)
+    parser.add_argument("--leverage", type=int, default=50)
+    args = parser.parse_args()
 
-# 2. Всі тікери
-all_t = get_all_tickers()
-print(f"[all_tickers] {len(all_t)} coins, BTC={all_t.get('BTC', '?')}")
+    print(f"MEXC_DEMO={MEXC_DEMO}")
+    print(f"WEB_TOKEN configured={bool(WEB_TOKEN)}")
+    print()
 
-# 3. Контракт
-c = get_contract_info(SYMBOL)
-print(f"[contract] maxLeverage={c.get('data', {}).get('maxLeverage', '?')}")
+    ticker = get_ticker(args.symbol)
+    print(f"[ticker] {args.symbol} price: {ticker.get('data', {}).get('lastPrice', '?')}")
 
-# 4. Глибина
-d = get_depth(SYMBOL)
-print(f"[depth] asks={len(d.get('asks', []))}, bids={len(d.get('bids', []))}")
+    all_tickers = get_all_tickers()
+    base_coin = args.symbol.replace("_USDT", "")
+    print(f"[all_tickers] {len(all_tickers)} coins, {base_coin}={all_tickers.get(base_coin, '?')}")
 
-# 5. Акаунт
-a = get_account_asset("USDT")
-print(f"[account] equity={a.get('data', {}).get('equity', '?')}")
+    contract = get_contract_info(args.symbol)
+    data = contract.get("data", {})
+    if isinstance(data, list):
+        data = data[0] if data else {}
+    print(f"[contract] maxLeverage={data.get('maxLeverage', '?')}")
 
-# 6. Позиції
-pos = get_open_positions(SYMBOL)
-print(f"[positions] count={len(pos.get('data', []))}")
+    depth = get_depth(args.symbol)
+    depth_data = depth.get("data", depth)
+    print(f"[depth] asks={len(depth_data.get('asks', []))}, bids={len(depth_data.get('bids', []))}")
 
-# 7. Зміна плеча
-r = set_leverage(SYMBOL, 50)
-print(f"[set_leverage] {json.dumps(r)}")
+    try:
+        account = get_account_asset("USDT")
+        print(f"[account] equity={account.get('data', {}).get('equity', '?')}")
 
-# 8. Ордер (MARKET BUY, 1 контракт)
-r = submit_order(SYMBOL, side=1, vol=1, price=0, order_type=5, leverage=50)
-print(f"[order] {json.dumps(r)}")
+        positions = get_open_positions(args.symbol)
+        print(f"[positions] count={len(positions.get('data', []))}")
+    except MexcAuthError as exc:
+        print(f"[private] skipped: {exc}")
+        return
 
-# 9. Zero-fee символи
-z = get_zero_fee_symbols()
-print(f"[zero_fee] {len(z)} symbols")
+    if args.live_leverage:
+        result = set_leverage(args.symbol, args.leverage)
+        print(f"[set_leverage] {json.dumps(result)}")
+    else:
+        print("[set_leverage] skipped; pass --live-leverage to run it")
 
-print("\nAll tests passed!")
+    symbols = get_zero_fee_symbols()
+    print(f"[zero_fee] {len(symbols)} symbols")
+    print("\nSmoke check passed")
+
+
+if __name__ == "__main__":
+    main()

@@ -15,18 +15,25 @@ from api.mexc import (get_ticker, get_open_positions, get_account_asset,
                        get_zero_fee_symbols, get_orderbook_summary,
                        get_all_tickers,
                        close_position, submit_order, set_leverage,
-                       calc_volume, get_max_leverage, has_api_keys,
+                       calc_volume, get_max_leverage,
                        is_auth_configured, MEXC_DEMO)
 import db
 from bot.paper_trading import PaperAccount, MARGIN_PER_TRADE, LEVERAGE, INITIAL_BALANCE
 
 BINANCE_API = "https://fapi.binance.com"
 POLL_INTERVAL = 1.0
-DEV_THRESHOLD = 0.001
+ENTRY_THRESHOLDS = {
+    "TON": 0.0003,    # 0.03% — 85.6% winrate, ~800 сделок/день
+    "ASTER": 0.0003,  # 0.03% — 87.3% winrate, ~200 сделок/день
+    "TAO": 0.0005,    # 0.05% — 70.7% winrate, ~175 сделок/день
+    "BCH": 0.0005,    # 0.05% — тест
+}
+DEFAULT_ENTRY_THRESHOLD = 0.001  # 0.1% для остальных монет
 CLOSE_THRESHOLD = 0.0002
-STALE_TIMEOUT = 15
+STALE_TIMEOUT = 60
 MAX_SPREAD_PCT = 0.5
 SPREAD_REFRESH_INTERVAL = 10
+SIGNAL_COOLDOWN = 11  # секунд между сигналами по одной монете
 
 TRADING_COINS_FILE = Path(__file__).parent / "trading_coins.json"
 SETTINGS_FILE = Path(__file__).parent / "settings.json"
@@ -60,7 +67,7 @@ def save_trading_coins(coins: list[str]):
 
 DEFAULT_SETTINGS = {
     "margin_fraction": 0.25,
-    "target_leverage": 50,
+    "target_leverage": 0,  # 0 = auto: макс. доступне (до 50x)
     "max_trades_per_day": 100,
 }
 
@@ -141,7 +148,7 @@ def load_coins():
 
 
 def setup_leverage_for_coins():
-    target = _settings.get("target_leverage", 50)
+    target = _settings.get("target_leverage", 0)
     coins = []
     try:
         coins = load_coins()
@@ -154,7 +161,10 @@ def setup_leverage_for_coins():
         try:
             sym = f"{coin}_USDT"
             max_lev = get_max_leverage(sym)
-            lev = min(target, max_lev)
+            if target and target > 0:
+                lev = min(target, max_lev)
+            else:
+                lev = min(50, max_lev)  # auto: макс. доступне до 50x
             if lev < 1:
                 lev = 1
             resp = set_leverage(sym, lev)
@@ -218,6 +228,7 @@ _paper_enabled = False
 MAX_TRADES_PER_SECOND = 5
 _real_trade_times: deque = deque(maxlen=MAX_TRADES_PER_SECOND)
 _paper_trade_times: deque = deque(maxlen=MAX_TRADES_PER_SECOND)
+_last_signal_time: dict[str, float] = {}
 
 
 def _calc_margin(equity: float) -> float:
@@ -304,7 +315,7 @@ def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[str], 
 
     s = _settings
     margin_fraction = s.get("margin_fraction", 0.25)
-    target_leverage = s.get("target_leverage", 50)
+    target_leverage = s.get("target_leverage", 0)
     max_trades = s.get("max_trades_per_day", 100)
 
     missing_prices = 0
@@ -348,9 +359,15 @@ def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[str], 
                 print(f"[EXIT] {coin}: dev={dev_pct:+.4f}% age={age:.0f}s MEXC={m_price} BINANCE={b_price} -> {reason}")
                 _do_close(coin, m_price, b_price, reason)
 
-        if abs(deviation) >= DEV_THRESHOLD and not in_pos:
+        threshold = ENTRY_THRESHOLDS.get(_canonical(coin).upper(), DEFAULT_ENTRY_THRESHOLD)
+        if abs(deviation) >= threshold and not in_pos:
             if _trading_coins and coin.upper() not in _trading_coins and _canonical(coin).upper() not in _trading_coins:
                 continue
+            # Per-coin cooldown between signals
+            last_sig = _last_signal_time.get(coin, 0)
+            if now_ts - last_sig < SIGNAL_COOLDOWN:
+                continue
+            _last_signal_time[coin] = now_ts
             # Check spread before entering
             ob = _spreads.get(coin)
             if ob is None:
@@ -365,7 +382,7 @@ def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[str], 
             sym = f"{coin}_USDT"
             equity = account.get("equity", 0)
             if equity <= 0:
-                print(f"[TRADE] SKIP {coin}: balance = 0 — онови MEXC_AUTH_TOKEN в .env")
+                print(f"[TRADE] SKIP {coin}: balance = 0 — онови WEB_TOKEN в .env")
                 continue
             if _daily_trades >= max_trades:
                 print(f"[TRADE] SKIP {coin}: денний ліміт {max_trades} угод вичерпано")
@@ -375,7 +392,10 @@ def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[str], 
                 continue
             margin = _calc_margin(equity)
             max_lev = get_max_leverage(sym)
-            leverage = min(target_leverage, max_lev)
+            if target_leverage and target_leverage > 0:
+                leverage = min(target_leverage, max_lev)
+            else:
+                leverage = min(50, max_lev)  # auto: макс. доступне до 50x
             if leverage < 1:
                 leverage = 1
             position_value = margin * leverage
@@ -383,7 +403,7 @@ def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[str], 
             try:
                 side = 1 if deviation > 0 else 3
                 label = "LONG" if deviation > 0 else "SHORT"
-                resp = submit_order(sym, side, vol, m_price, leverage=leverage)
+                resp = submit_order(sym, side, vol, m_price, order_type=4, leverage=leverage)
                 if resp.get("success"):
                     _position_entry[coin] = {
                         "entry_price": m_price,
@@ -582,13 +602,14 @@ def paper_run_trading(mexc_prices, binance_prices, coins):
         if not _can_open_trade(_paper_trade_times):
             continue
 
+        threshold = ENTRY_THRESHOLDS.get(_canonical(coin).upper(), DEFAULT_ENTRY_THRESHOLD)
         deviation = (b - m) / m
-        if deviation >= DEV_THRESHOLD:
+        if deviation >= threshold:
             account.open_long(coin, m)
-            print(f"[PAPER] ENTER LONG {coin} | dev={deviation*100:+.4f}% | MEXC={m}")
-        elif deviation <= -DEV_THRESHOLD:
+            print(f"[PAPER] ENTER LONG {coin} | dev={deviation*100:+.4f}% | threshold={threshold*100:.3f}% | MEXC={m}")
+        elif deviation <= -threshold:
             account.open_short(coin, m)
-            print(f"[PAPER] ENTER SHORT {coin} | dev={deviation*100:+.4f}% | MEXC={m}")
+            print(f"[PAPER] ENTER SHORT {coin} | dev={deviation*100:+.4f}% | threshold={threshold*100:.3f}% | MEXC={m}")
 
 
 def update_cache():
@@ -644,7 +665,7 @@ def update_cache():
                             elif res:
                                 print(f"[CACHE] Помилка account: {res.get('msg', 'невідома')}")
                             else:
-                                print("[CACHE] Помилка account: запит не вдався (перевір MEXC_AUTH_TOKEN)")
+                                print("[CACHE] Помилка account: запит не вдався (перевір WEB_TOKEN)")
                         elif tag == "positions":
                             raw_positions = res
                     except Exception:
@@ -756,7 +777,7 @@ def update_cache():
                 if update_cache._diag_cycle % 5 == 0:
                     dev_coins = sum(1 for c in coins if abs(
                         ((binance_prices.get(f"{_canonical(c)}USDT") or 0) - (mexc_prices.get(c) or 0)) / (mexc_prices.get(c) or 1)
-                    ) >= DEV_THRESHOLD)
+                    ) >= DEFAULT_ENTRY_THRESHOLD)
                     lines = [f"[DIAG] Цикл #{update_cache._diag_cycle}: equity=${account.get('equity', 0):.2f}, "
                              f"dev≥0.1%: {dev_coins}, в позиції: {len(pos_set)}"]
                     if pos_set:
@@ -862,9 +883,9 @@ def shutdown_cleanup():
 def start_updater():
     global _updater_thread
     if is_auth_configured():
-        print(f"[DASHBOARD] MEXC_AUTH_TOKEN знайдено, авторизація через Web ID (куки)")
+        print(f"[DASHBOARD] WEB_TOKEN знайдено, авторизація через MEXC web token")
     else:
-        print(f"[DASHBOARD] УВАГА: MEXC_AUTH_TOKEN не знайдено! Торгівля недоступна. Онови .env")
+        print(f"[DASHBOARD] УВАГА: WEB_TOKEN не знайдено! Торгівля недоступна. Онови .env")
     try:
         db.init_db()
     except Exception as e:
@@ -905,8 +926,8 @@ async def emergency_stop():
 async def trading_start():
     global _trading_enabled
     if not is_auth_configured():
-        print("[DASHBOARD] Торгівлю не запущено — MEXC_AUTH_TOKEN не налаштовано")
-        return JSONResponse({"success": False, "error": "MEXC_AUTH_TOKEN не налаштований. Перевір .env"})
+        print("[DASHBOARD] Торгівлю не запущено — WEB_TOKEN не налаштовано")
+        return JSONResponse({"success": False, "error": "WEB_TOKEN не налаштований. Перевір .env"})
     # Встановлюємо плече у фоні — не блокуємо відповідь
     threading.Thread(target=_bg_setup_leverage, daemon=True).start()
     _trading_enabled = True
