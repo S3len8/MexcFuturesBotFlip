@@ -135,7 +135,7 @@ def get_trade_history(limit: int = 100) -> list[dict]:
                 "pnl": r[6],
                 "pnl_percent": r[7],
                 "reason": r[8],
-                "opened_at": r[9].strftime("%H:%M:%S") if r[9] else "",
+                "opened_at": r[9].strftime("%Y-%m-%d %H:%M:%S") if r[9] else "",
                 "closed_at": r[10].strftime("%Y-%m-%d %H:%M:%S") if r[10] else "",
                 "entry_binance_price": r[11],
                 "exit_binance_price": r[12],

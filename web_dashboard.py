@@ -204,7 +204,7 @@ _trading_enabled = False
 _trade_stats = {"total": 0, "wins": 0, "losses": 0}
 _position_open_time: dict[str, float] = {}
 _price_history: dict[str, deque] = {}
-MAX_HISTORY = 1800  # 1 hour at 2s
+MAX_HISTORY = 21600  # about 6 hours at 1s
 
 _spreads: dict[str, float] = {}
 _spread_cycle = 0
@@ -231,6 +231,9 @@ MAX_TRADES_PER_SECOND = 5
 _real_trade_times: deque = deque(maxlen=MAX_TRADES_PER_SECOND)
 _paper_trade_times: deque = deque(maxlen=MAX_TRADES_PER_SECOND)
 _last_signal_time: dict[str, float] = {}
+_paper_last_signal_time: dict[str, float] = {}
+_paper_daily_trades = 0
+_paper_daily_trades_date = datetime.now(timezone.utc).date()
 _fee_kill_triggered = False
 _fee_kill_reason = ""
 
@@ -668,12 +671,18 @@ def _write_real_trades_csv():
 
 
 def paper_run_trading(mexc_prices, binance_prices, coins):
-    global _paper_account
+    global _paper_account, _paper_daily_trades, _paper_daily_trades_date
     account = _paper_account
+    now_ts = time.time()
+
+    today = datetime.now(timezone.utc).date()
+    if today != _paper_daily_trades_date:
+        _paper_daily_trades = 0
+        _paper_daily_trades_date = today
 
     account.update_prices(mexc_prices)
-    account.close_stale_positions(mexc_prices)
-    account.close_tp_sl(mexc_prices)
+
+    closed_this_cycle = set()
 
     # Convergence close
     for coin in list(account.open_positions.keys()):
@@ -684,9 +693,33 @@ def paper_run_trading(mexc_prices, binance_prices, coins):
         dev = abs((b - m) / m)
         if dev < CLOSE_THRESHOLD:
             print(f"[PAPER] CLOSE {coin} — convergence | dev={dev*100:.4f}%")
-            account.close_position(coin, m, "convergence")
+            account.close_position(coin, m, "convergence", exit_binance_price=b)
+            closed_this_cycle.add(coin)
+            continue
+
+        pos = account.open_positions.get(coin)
+        if not pos:
+            continue
+        age = now_ts - pos.open_time
+        if pos.side == "LONG":
+            change_pct = (m - pos.entry_price) / pos.entry_price * 100
+        else:
+            change_pct = (pos.entry_price - m) / pos.entry_price * 100
+        stop_loss_pct = _paper_settings.get("stop_loss_pct", -5.0)
+        take_profit_pct = _paper_settings.get("take_profit_pct", 5.0)
+        if change_pct <= stop_loss_pct:
+            account.close_position(coin, m, f"stop-loss {change_pct:.1f}%", exit_binance_price=b)
+            closed_this_cycle.add(coin)
+        elif change_pct >= take_profit_pct:
+            account.close_position(coin, m, f"take-profit {change_pct:.1f}%", exit_binance_price=b)
+            closed_this_cycle.add(coin)
+        elif age > STALE_TIMEOUT:
+            account.close_position(coin, m, f"stale {age:.0f}s", exit_binance_price=b)
+            closed_this_cycle.add(coin)
 
     # New entries
+    max_trades = _settings.get("max_trades_per_day", 100)
+    target_leverage = _paper_settings.get("leverage", _settings.get("target_leverage", 50))
     for coin in coins:
         if _trading_coins and coin.upper() not in _trading_coins and _canonical(coin).upper() not in _trading_coins:
             continue
@@ -696,17 +729,49 @@ def paper_run_trading(mexc_prices, binance_prices, coins):
             continue
         if coin in account.open_positions:
             continue
-        if not _can_open_trade(_paper_trade_times):
+        if coin in closed_this_cycle:
             continue
 
         threshold = ENTRY_THRESHOLDS.get(_canonical(coin).upper(), DEFAULT_ENTRY_THRESHOLD)
         deviation = (b - m) / m
+        if abs(deviation) < threshold:
+            continue
+
+        last_sig = _paper_last_signal_time.get(coin, 0)
+        if now_ts - last_sig < SIGNAL_COOLDOWN:
+            continue
+
+        ob = _spreads.get(coin)
+        if ob is None:
+            ob = get_orderbook_summary(f"{coin}_USDT")
+            if ob is not None:
+                _spreads[coin] = ob
+        spread_pct = ob.get("spread_pct", 999) if ob else None
+        if spread_pct is not None and spread_pct > MAX_SPREAD_PCT:
+            print(f"[PAPER] SKIP {coin}: spread {spread_pct:.2f}% > {MAX_SPREAD_PCT}%")
+            continue
+
+        if _paper_daily_trades >= max_trades:
+            print(f"[PAPER] SKIP {coin}: daily trade limit {max_trades} reached")
+            continue
+        if not _can_open_trade(_paper_trade_times):
+            continue
+
+        sym = f"{coin}_USDT"
+        max_lev = get_max_leverage(sym)
+        leverage = min(target_leverage, max_lev) if target_leverage and target_leverage > 0 else min(50, max_lev)
+        leverage = max(1, leverage)
+        opened = False
         if deviation >= threshold:
-            account.open_long(coin, m)
-            print(f"[PAPER] ENTER LONG {coin} | dev={deviation*100:+.4f}% | threshold={threshold*100:.3f}% | MEXC={m}")
-        elif deviation <= -threshold:
-            account.open_short(coin, m)
-            print(f"[PAPER] ENTER SHORT {coin} | dev={deviation*100:+.4f}% | threshold={threshold*100:.3f}% | MEXC={m}")
+            opened = account.open_long(coin, m, leverage=leverage, entry_binance_price=b)
+            label = "LONG"
+        else:
+            opened = account.open_short(coin, m, leverage=leverage, entry_binance_price=b)
+            label = "SHORT"
+        if opened:
+            _paper_last_signal_time[coin] = now_ts
+            _paper_daily_trades += 1
+            print(f"[PAPER] ENTER {label} {coin} | dev={deviation*100:+.4f}% | threshold={threshold*100:.3f}% | MEXC={m} | fee=0")
 
 
 def update_cache():
@@ -934,6 +999,10 @@ def update_cache():
                             "age": round(time.time() - pos.open_time),
                             "margin": pos.margin,
                             "leverage": pos.leverage,
+                            "volume": pos.volume,
+                            "entry_fee": 0.0,
+                            "exit_fee": 0.0,
+                            "total_fee": 0.0,
                         }
                         for sym, pos in _paper_account.open_positions.items()
                     ],
@@ -950,6 +1019,12 @@ def update_cache():
                             "close_time": datetime.fromtimestamp(t.close_time).strftime("%Y-%m-%d %H:%M:%S") if t.close_time else "",
                             "margin": t.margin,
                             "leverage": t.leverage,
+                            "volume": t.volume,
+                            "entry_binance_price": t.entry_binance_price,
+                            "exit_binance_price": t.exit_binance_price,
+                            "entry_fee": 0.0,
+                            "exit_fee": 0.0,
+                            "total_fee": 0.0,
                         }
                         for t in reversed(_paper_account.trade_history[-100:])
                     ],
@@ -1053,12 +1128,18 @@ CLOSE_THRESHOLD_PCT = 0.02
 
 
 @app.get("/api/coin_history/{symbol}")
-async def coin_history(symbol: str):
+async def coin_history(symbol: str, start: float | None = None, end: float | None = None):
     symbol = symbol.upper()
     key = _mexc_name(symbol)
     history = list(_price_history.get(key, []))
     if not history:
         return JSONResponse({"symbol": symbol, "history": [], "stats": {}})
+
+    if start is not None or end is not None:
+        pad = 30
+        left = (start - pad) if start is not None else float("-inf")
+        right = (end + pad) if end is not None else float("inf")
+        history = [h for h in history if left <= h["ts"] <= right]
 
     cutoff = time.time() - 3600
     recent = [h for h in history if h["ts"] >= cutoff]
@@ -1076,7 +1157,7 @@ async def coin_history(symbol: str):
 
     return JSONResponse({
         "symbol": symbol,
-        "history": history[-900:],
+        "history": history[-1800:],
         "stats": {
             "convergences": convergences,
             "avg_interval": avg_interval,
@@ -1233,13 +1314,17 @@ async def paper_trades_csv():
     w.writerow([
         "symbol", "side", "entry_price", "exit_price",
         "pnl", "pnl_percent", "volume", "margin",
-        "leverage", "reason", "open_time", "close_time",
+        "leverage", "reason", "entry_binance_price",
+        "exit_binance_price", "entry_fee", "exit_fee", "total_fee",
+        "open_time", "close_time",
     ])
     for t in _paper_account.trade_history:
         w.writerow([
             t.symbol, t.side, t.entry_price, t.exit_price or "",
             round(t.pnl, 2) if t.pnl else "", round(t.pnl_percent, 2) if t.pnl_percent else "",
             t.volume, t.margin, t.leverage, t.reason,
+            t.entry_binance_price or "", t.exit_binance_price or "",
+            0.0, 0.0, 0.0,
             datetime.fromtimestamp(t.open_time).strftime("%Y-%m-%d %H:%M:%S") if t.open_time else "",
             datetime.fromtimestamp(t.close_time).strftime("%Y-%m-%d %H:%M:%S") if t.close_time else "",
         ])

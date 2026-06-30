@@ -13,7 +13,7 @@ load_dotenv()
 BINANCE_API = "https://fapi.binance.com"
 ENTRY_THRESHOLDS = {
     "TON": 0.0003,
-    "ASTR": 0.0003,
+    "ASTER": 0.0003,
     "TAO": 0.0005,
     "BCH": 0.0005,
 }

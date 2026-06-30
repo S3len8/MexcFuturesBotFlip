@@ -6,6 +6,8 @@ from datetime import datetime
 from dataclasses import dataclass, asdict
 from typing import Optional
 
+from api.mexc import calc_volume
+
 DATA_FILE = str(Path(__file__).parent.parent / "paper_trades.json")
 
 INITIAL_BALANCE = 20.0
@@ -26,10 +28,15 @@ class PaperPosition:
     leverage: int
     volume: float
     open_time: float
+    entry_binance_price: Optional[float] = None
     close_time: Optional[float] = None
     exit_price: Optional[float] = None
+    exit_binance_price: Optional[float] = None
     pnl: Optional[float] = None
     pnl_percent: Optional[float] = None
+    entry_fee: float = 0.0
+    exit_fee: float = 0.0
+    total_fee: float = 0.0
     reason: str = ""
 
 
@@ -50,56 +57,81 @@ class PaperAccount:
     def available_margin(self) -> float:
         return self.balance - self.margin_used
 
-    def _margin_for_trade(self) -> float:
-        bal = self.balance
-        if bal <= 20:
-            return bal * 0.25
-        elif bal >= 50:
-            return bal * 0.20
+    def _margin_for_trade(self, equity: Optional[float] = None) -> float:
+        account_value = self.equity if equity is None else equity
+        if account_value <= 20:
+            return account_value * 0.25
+        elif account_value >= 50:
+            return account_value * 0.20
         else:
-            return 5 + (bal - 20) * 5 / 30
+            return 5 + (account_value - 20) * 5 / 30
 
-    def open_long(self, symbol: str, price: float) -> bool:
+    def open_long(
+        self,
+        symbol: str,
+        price: float,
+        *,
+        leverage: Optional[int] = None,
+        entry_binance_price: Optional[float] = None,
+    ) -> bool:
         margin = self._margin_for_trade()
         if self.available_margin < margin:
             return False
         if symbol in self.open_positions:
             return False
-        vol = (margin * LEVERAGE) / price
+        lev = leverage or LEVERAGE
+        vol = calc_volume(f"{symbol}_USDT", margin * lev, price)
         pos = PaperPosition(
             symbol=symbol,
             side="LONG",
             entry_price=price,
             margin=margin,
-            leverage=LEVERAGE,
+            leverage=lev,
             volume=vol,
             open_time=time.time(),
+            entry_binance_price=entry_binance_price,
         )
         self.open_positions[symbol] = pos
         self.margin_used += margin
         return True
 
-    def open_short(self, symbol: str, price: float) -> bool:
+    def open_short(
+        self,
+        symbol: str,
+        price: float,
+        *,
+        leverage: Optional[int] = None,
+        entry_binance_price: Optional[float] = None,
+    ) -> bool:
         margin = self._margin_for_trade()
         if self.available_margin < margin:
             return False
         if symbol in self.open_positions:
             return False
-        vol = (margin * LEVERAGE) / price
+        lev = leverage or LEVERAGE
+        vol = calc_volume(f"{symbol}_USDT", margin * lev, price)
         pos = PaperPosition(
             symbol=symbol,
             side="SHORT",
             entry_price=price,
             margin=margin,
-            leverage=LEVERAGE,
+            leverage=lev,
             volume=vol,
             open_time=time.time(),
+            entry_binance_price=entry_binance_price,
         )
         self.open_positions[symbol] = pos
         self.margin_used += margin
         return True
 
-    def close_position(self, symbol: str, price: float, reason: str = "convergence"):
+    def close_position(
+        self,
+        symbol: str,
+        price: float,
+        reason: str = "convergence",
+        *,
+        exit_binance_price: Optional[float] = None,
+    ):
         pos = self.open_positions.pop(symbol, None)
         if not pos:
             return
@@ -112,7 +144,11 @@ class PaperAccount:
         pos.pnl = pos.margin * pos.leverage * change
         pos.pnl_percent = change * 100
         pos.exit_price = price
+        pos.exit_binance_price = exit_binance_price
         pos.close_time = time.time()
+        pos.entry_fee = 0.0
+        pos.exit_fee = 0.0
+        pos.total_fee = 0.0
         pos.reason = reason
 
         self.balance += pos.pnl
@@ -201,7 +237,9 @@ class PaperAccount:
             writer.writerow([
                 "symbol", "side", "entry_price", "exit_price",
                 "pnl", "pnl_percent", "volume", "margin",
-                "leverage", "reason", "open_time", "close_time",
+                "leverage", "reason", "entry_binance_price",
+                "exit_binance_price", "entry_fee", "exit_fee", "total_fee",
+                "open_time", "close_time",
             ])
             for t in self.trade_history:
                 writer.writerow([
@@ -215,6 +253,11 @@ class PaperAccount:
                     t.margin,
                     t.leverage,
                     t.reason,
+                    t.entry_binance_price or "",
+                    t.exit_binance_price or "",
+                    0.0,
+                    0.0,
+                    0.0,
                     datetime.fromtimestamp(t.open_time).strftime("%Y-%m-%d %H:%M:%S") if t.open_time else "",
                     datetime.fromtimestamp(t.close_time).strftime("%Y-%m-%d %H:%M:%S") if t.close_time else "",
                 ])

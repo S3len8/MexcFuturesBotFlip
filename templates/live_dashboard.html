@@ -271,7 +271,7 @@ td.open-status.closed { background: rgba(156,163,175,0.15); color: #9CA3AF; }
   border: 1px solid #1F2937;
   border-radius: 12px;
   width: 100%;
-  max-width: 900px;
+  max-width: 1120px;
   max-height: 90vh;
   overflow-y: auto;
   padding: 24px;
@@ -281,16 +281,20 @@ td.open-status.closed { background: rgba(156,163,175,0.15); color: #9CA3AF; }
   margin-bottom: 16px;
 }
 .chart-modal-title { font-weight: 700; font-size: 18px; }
+.chart-modal-subtitle { color: #9CA3AF; font-size: 12px; margin-top: 4px; }
 .chart-modal-close {
   background: none; border: none; color: #9CA3AF; font-size: 24px;
   cursor: pointer; padding: 0 4px;
 }
 .chart-modal-close:hover { color: #F3F4F6; }
-.chart-wrap { position: relative; width: 100%; height: 400px; }
+.chart-wrap { position: relative; width: 100%; height: 520px; }
+.chart-wrap canvas { width: 100%; height: 100%; display: block; }
 .chart-stats {
   display: grid; grid-template-columns: repeat(4, 1fr);
   gap: 12px; margin-top: 16px;
 }
+.trade-row { cursor: pointer; }
+.trade-row:hover td { background: rgba(59,130,246,0.06); }
 
 /* Modal */
 .modal-overlay {
@@ -738,6 +742,31 @@ const API = '/api/live';
 
 function fmt(v, d) { return v != null ? Number(v).toFixed(d) : '-'; }
 
+function encodeTradePayload(trade) {
+  return encodeURIComponent(JSON.stringify(trade));
+}
+
+function openTradeChartFromPayload(payload) {
+  try {
+    openTradeChart(JSON.parse(decodeURIComponent(payload)));
+  } catch (e) {
+    console.error(e);
+  }
+}
+
+function parseTradeTime(value, closedAt) {
+  if (!value) return null;
+  const normalized = String(value).trim().replace(' ', 'T');
+  let parsed = new Date(normalized);
+  if (!Number.isNaN(parsed.getTime())) return parsed;
+  if (/^\d{2}:\d{2}(:\d{2})?$/.test(value) && closedAt) {
+    const base = String(closedAt).split(' ')[0];
+    parsed = new Date(base + 'T' + value);
+    if (!Number.isNaN(parsed.getTime())) return parsed;
+  }
+  return null;
+}
+
 let prevPositions = {};
 window._tradeHistoryCounter = 0;
 
@@ -953,7 +982,21 @@ async function renderTradeHistory() {
     tbody.innerHTML = trades.map(t => {
       const pnlClass = t.pnl >= 0 ? 'positive' : 'negative';
       const sideClass = t.side === 'LONG' ? 'long' : 'short';
-      return `<tr>
+      const encodedTrade = encodeTradePayload({
+        mode: 'real',
+        symbol: t.symbol,
+        side: t.side,
+        opened_at: t.opened_at,
+        closed_at: t.closed_at,
+        entry_price: t.entry_price,
+        exit_price: t.exit_price,
+        entry_binance_price: t.entry_binance_price,
+        exit_binance_price: t.exit_binance_price,
+        pnl: t.pnl,
+        pnl_percent: t.pnl_percent,
+        reason: t.reason,
+      });
+      return `<tr class="trade-row" title="Open Binance/MEXC chart" onclick="openTradeChartFromPayload('${encodedTrade}')">
         <td style="font-size:11px">${t.opened_at || '-'}</td>
         <td style="font-size:11px">${t.closed_at || '-'}</td>
         <td><strong>${t.symbol}</strong></td>
@@ -1200,7 +1243,21 @@ function renderPaperTradeHistory(trades) {
   tbody.innerHTML = trades.map(t => {
     const pnlClass = t.pnl >= 0 ? 'positive' : 'negative';
     const sideClass = t.side === 'LONG' ? 'long' : 'short';
-    return `<tr>
+    const encodedTrade = encodeTradePayload({
+      mode: 'paper',
+      symbol: t.symbol,
+      side: t.side,
+      opened_at: t.open_time,
+      closed_at: t.close_time,
+      entry_price: t.entry_price,
+      exit_price: t.exit_price,
+      entry_binance_price: t.entry_binance_price,
+      exit_binance_price: t.exit_binance_price,
+      pnl: t.pnl,
+      pnl_percent: t.pnl_percent,
+      reason: t.reason,
+    });
+    return `<tr class="trade-row" title="Open Binance/MEXC chart" onclick="openTradeChartFromPayload('${encodedTrade}')">
       <td style="font-size:11px">${t.open_time || '-'}</td>
       <td style="font-size:11px">${t.close_time || '-'}</td>
       <td><strong>${t.symbol}</strong></td>
@@ -1291,7 +1348,10 @@ document.getElementById('paperResetModal').addEventListener('click', function(e)
 <div class="chart-modal" id="chartModal">
   <div class="chart-modal-content">
     <div class="chart-modal-header">
-      <div class="chart-modal-title" id="chartTitle">BTC/USDT</div>
+      <div>
+        <div class="chart-modal-title" id="chartTitle">BTC/USDT</div>
+        <div class="chart-modal-subtitle" id="chartSubtitle">Binance and MEXC prices</div>
+      </div>
       <button class="chart-modal-close" id="chartClose">&times;</button>
     </div>
     <div class="chart-wrap"><canvas id="priceChart"></canvas></div>
@@ -1310,11 +1370,27 @@ let chartInstance = null;
 function openChart(symbol) {
   document.getElementById('chartModal').classList.add('active');
   document.getElementById('chartTitle').textContent = symbol + '/USDT';
+  document.getElementById('chartSubtitle').textContent = 'Binance and MEXC prices';
   document.getElementById('csConvergences').textContent = '...';
   document.getElementById('csAvgInterval').textContent = '...';
   document.getElementById('csMaxDev').textContent = '...';
   document.getElementById('csCurrentDev').textContent = '...';
-  fetchChartData(symbol);
+  setChartStatLabels('Convergences/hour', 'Avg interval', 'Max deviation', 'Current deviation');
+  fetchChartData(symbol, null);
+}
+
+function openTradeChart(trade) {
+  const entryTime = parseTradeTime(trade.opened_at, trade.closed_at);
+  const exitTime = parseTradeTime(trade.closed_at, trade.closed_at);
+  document.getElementById('chartModal').classList.add('active');
+  document.getElementById('chartTitle').textContent = trade.symbol + '/USDT ' + (trade.side || '');
+  document.getElementById('chartSubtitle').textContent = (trade.mode === 'paper' ? 'Paper trade' : 'Closed trade') + ' - ' + (trade.reason || 'trade');
+  document.getElementById('csConvergences').textContent = '...';
+  document.getElementById('csAvgInterval').textContent = '...';
+  document.getElementById('csMaxDev').textContent = '...';
+  document.getElementById('csCurrentDev').textContent = '...';
+  setChartStatLabels('Entry MEXC', 'Exit MEXC', 'PnL', 'PnL %');
+  fetchChartData(trade.symbol, { ...trade, entryTime, exitTime });
 }
 
 function closeChart() {
@@ -1322,27 +1398,151 @@ function closeChart() {
   if (chartInstance) { chartInstance.destroy(); chartInstance = null; }
 }
 
-async function fetchChartData(symbol) {
+function setChartStatLabels(a, b, c, d) {
+  const labels = document.querySelectorAll('.chart-stats .stat-card-label');
+  if (labels[0]) labels[0].textContent = a;
+  if (labels[1]) labels[1].textContent = b;
+  if (labels[2]) labels[2].textContent = c;
+  if (labels[3]) labels[3].textContent = d;
+}
+
+function tradeMarker(label, time, price, color) {
+  if (!time || price == null) return null;
+  return {
+    label,
+    data: [{ x: time, y: Number(price) }],
+    type: 'scatter',
+    borderColor: color,
+    backgroundColor: color,
+    pointRadius: 6,
+    pointHoverRadius: 8,
+    showLine: false,
+  };
+}
+
+function drawFallbackChart(canvas, datasets) {
+  const dpr = window.devicePixelRatio || 1;
+  const width = Math.max(canvas.clientWidth, 320);
+  const height = Math.max(canvas.clientHeight, 260);
+  canvas.width = width * dpr;
+  canvas.height = height * dpr;
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, width, height);
+
+  const lines = datasets.filter(ds => ds.type !== 'scatter');
+  const points = datasets.filter(ds => ds.type === 'scatter');
+  const all = datasets.flatMap(ds => ds.data || []).filter(p => p && p.x && Number.isFinite(Number(p.y)));
+  if (!all.length) return;
+
+  const minX = Math.min(...all.map(p => p.x.getTime()));
+  const maxX = Math.max(...all.map(p => p.x.getTime()));
+  const minYRaw = Math.min(...all.map(p => Number(p.y)));
+  const maxYRaw = Math.max(...all.map(p => Number(p.y)));
+  const yPad = Math.max((maxYRaw - minYRaw) * 0.08, Math.abs(maxYRaw || 1) * 0.0005);
+  const minY = minYRaw - yPad;
+  const maxY = maxYRaw + yPad;
+  const pad = { left: 64, right: 18, top: 18, bottom: 34 };
+  const plotW = width - pad.left - pad.right;
+  const plotH = height - pad.top - pad.bottom;
+  const xFor = d => pad.left + ((d.getTime() - minX) / Math.max(maxX - minX, 1)) * plotW;
+  const yFor = v => pad.top + (1 - ((Number(v) - minY) / Math.max(maxY - minY, 1))) * plotH;
+
+  ctx.fillStyle = '#111827';
+  ctx.fillRect(0, 0, width, height);
+  ctx.strokeStyle = 'rgba(255,255,255,0.07)';
+  ctx.lineWidth = 1;
+  ctx.font = '11px Inter, sans-serif';
+  ctx.fillStyle = '#9CA3AF';
+  for (let i = 0; i <= 5; i++) {
+    const y = pad.top + (plotH * i / 5);
+    const value = maxY - ((maxY - minY) * i / 5);
+    ctx.beginPath();
+    ctx.moveTo(pad.left, y);
+    ctx.lineTo(width - pad.right, y);
+    ctx.stroke();
+    ctx.fillText('$' + value.toFixed(4), 8, y + 4);
+  }
+  for (let i = 0; i <= 6; i++) {
+    const x = pad.left + (plotW * i / 6);
+    const ts = new Date(minX + ((maxX - minX) * i / 6));
+    ctx.beginPath();
+    ctx.moveTo(x, pad.top);
+    ctx.lineTo(x, height - pad.bottom);
+    ctx.stroke();
+    ctx.fillText(ts.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }), x - 16, height - 10);
+  }
+
+  lines.forEach(ds => {
+    ctx.strokeStyle = ds.borderColor;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ds.data.forEach((p, i) => {
+      const x = xFor(p.x);
+      const y = yFor(p.y);
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+  });
+
+  points.forEach(ds => {
+    const p = ds.data[0];
+    if (!p) return;
+    const x = xFor(p.x);
+    const y = yFor(p.y);
+    ctx.fillStyle = ds.backgroundColor;
+    ctx.strokeStyle = '#0B0F19';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(x, y, 6, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#F3F4F6';
+    ctx.fillText(ds.label, Math.min(x + 8, width - 120), Math.max(y - 8, 16));
+  });
+}
+
+async function fetchChartData(symbol, trade) {
   try {
-    const r = await fetch('/api/coin_history/' + symbol);
+    let url = '/api/coin_history/' + symbol;
+    if (trade?.entryTime || trade?.exitTime) {
+      const start = trade.entryTime ? trade.entryTime.getTime() / 1000 : '';
+      const end = trade.exitTime ? trade.exitTime.getTime() / 1000 : '';
+      url += `?start=${start}&end=${end}`;
+    }
+    const r = await fetch(url);
     const d = await r.json();
     if (!d.history || !d.history.length) return;
 
-    const labels = d.history.map(h => new Date(h.ts * 1000));
-    const binanceData = d.history.map(h => h.binance);
-    const mexcData = d.history.map(h => h.mexc);
+    const binanceData = d.history.map(h => ({ x: new Date(h.ts * 1000), y: h.binance }));
+    const mexcData = d.history.map(h => ({ x: new Date(h.ts * 1000), y: h.mexc }));
 
     if (chartInstance) chartInstance.destroy();
 
-    const ctx = document.getElementById('priceChart').getContext('2d');
+    const datasets = [
+      { label: 'Binance', data: binanceData, borderColor: '#10B981', backgroundColor: 'rgba(16,185,129,0.05)', borderWidth: 1.8, pointRadius: 0, tension: 0.15 },
+      { label: 'MEXC', data: mexcData, borderColor: '#3B82F6', backgroundColor: 'rgba(59,130,246,0.05)', borderWidth: 1.8, pointRadius: 0, tension: 0.15 },
+    ];
+    if (trade) {
+      [
+        tradeMarker('MEXC entry', trade.entryTime, trade.entry_price, '#F59E0B'),
+        tradeMarker('MEXC exit', trade.exitTime, trade.exit_price, '#F97316'),
+        tradeMarker('Binance entry', trade.entryTime, trade.entry_binance_price, '#A78BFA'),
+        tradeMarker('Binance exit', trade.exitTime, trade.exit_binance_price, '#EC4899'),
+      ].filter(Boolean).forEach(ds => datasets.push(ds));
+    }
+
+    const canvas = document.getElementById('priceChart');
+    if (!window.Chart) {
+      drawFallbackChart(canvas, datasets);
+      chartInstance = { destroy: () => canvas.getContext('2d').clearRect(0, 0, canvas.width, canvas.height) };
+    } else {
+    const ctx = canvas.getContext('2d');
     chartInstance = new Chart(ctx, {
       type: 'line',
       data: {
-        labels: labels,
-        datasets: [
-          { label: 'Binance', data: binanceData, borderColor: '#10B981', backgroundColor: 'rgba(16,185,129,0.05)', borderWidth: 1.5, pointRadius: 0, tension: 0.1 },
-          { label: 'MEXC', data: mexcData, borderColor: '#3B82F6', backgroundColor: 'rgba(59,130,246,0.05)', borderWidth: 1.5, pointRadius: 0, tension: 0.1 },
-        ]
+        datasets
       },
       options: {
         responsive: true, maintainAspectRatio: false,
@@ -1352,7 +1552,7 @@ async function fetchChartData(symbol) {
           tooltip: {
             backgroundColor: '#1F2937', titleColor: '#F3F4F6', bodyColor: '#F3F4F6',
             borderColor: '#374151', borderWidth: 1, cornerRadius: 8, padding: 12,
-            callbacks: { label: function(ctx) { return ctx.dataset.label + ': $' + ctx.parsed.y.toFixed(4); } }
+            callbacks: { label: function(ctx) { return ctx.dataset.label + ': $' + Number(ctx.parsed.y).toFixed(4); } }
           }
         },
         scales: {
@@ -1368,18 +1568,32 @@ async function fetchChartData(symbol) {
         }
       }
     });
+    }
 
-    const s = d.stats || {};
-    document.getElementById('csConvergences').textContent = s.convergences ?? '-';
-    document.getElementById('csAvgInterval').textContent = s.avg_interval ? s.avg_interval + 's' : '-';
-    const maxDev = s.max_deviation || 0;
-    const maxDevEl = document.getElementById('csMaxDev');
-    maxDevEl.textContent = maxDev ? maxDev.toFixed(3) + '%' : '-';
-    maxDevEl.className = 'stat-card-value ' + (Math.abs(maxDev) > 0.1 ? 'negative' : 'positive');
-    const curDev = s.current_deviation || 0;
-    const curDevEl = document.getElementById('csCurrentDev');
-    curDevEl.textContent = (curDev >= 0 ? '+' : '') + (curDev ? curDev.toFixed(3) + '%' : '-');
-    curDevEl.className = 'stat-card-value ' + (Math.abs(curDev) > 0.1 ? 'negative' : 'positive');
+    if (trade) {
+      document.getElementById('csConvergences').textContent = '$' + fmt(trade.entry_price, 4);
+      document.getElementById('csAvgInterval').textContent = '$' + fmt(trade.exit_price, 4);
+      const pnl = Number(trade.pnl || 0);
+      const pnlPct = Number(trade.pnl_percent || 0);
+      const pnlEl = document.getElementById('csMaxDev');
+      const pctEl = document.getElementById('csCurrentDev');
+      pnlEl.textContent = (pnl >= 0 ? '+' : '') + '$' + (Math.abs(pnl) < 0.01 ? pnl.toFixed(4) : pnl.toFixed(2));
+      pctEl.textContent = (pnlPct >= 0 ? '+' : '') + (Math.abs(pnlPct) < 0.01 ? pnlPct.toFixed(4) : pnlPct.toFixed(2)) + '%';
+      pnlEl.className = 'stat-card-value ' + (pnl >= 0 ? 'positive' : 'negative');
+      pctEl.className = 'stat-card-value ' + (pnlPct >= 0 ? 'positive' : 'negative');
+    } else {
+      const s = d.stats || {};
+      document.getElementById('csConvergences').textContent = s.convergences ?? '-';
+      document.getElementById('csAvgInterval').textContent = s.avg_interval ? s.avg_interval + 's' : '-';
+      const maxDev = s.max_deviation || 0;
+      const maxDevEl = document.getElementById('csMaxDev');
+      maxDevEl.textContent = maxDev ? maxDev.toFixed(3) + '%' : '-';
+      maxDevEl.className = 'stat-card-value ' + (Math.abs(maxDev) > 0.1 ? 'negative' : 'positive');
+      const curDev = s.current_deviation || 0;
+      const curDevEl = document.getElementById('csCurrentDev');
+      curDevEl.textContent = (curDev >= 0 ? '+' : '') + (curDev ? curDev.toFixed(3) + '%' : '-');
+      curDevEl.className = 'stat-card-value ' + (Math.abs(curDev) > 0.1 ? 'negative' : 'positive');
+    }
   } catch (e) { console.error(e); }
 }
 
