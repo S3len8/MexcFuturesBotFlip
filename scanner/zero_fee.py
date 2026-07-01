@@ -15,7 +15,7 @@ def is_crypto(name: str) -> bool:
     return u not in NON_CRYPTO
 
 
-SYMBOL_MAP = {"TONCOIN": "TON"}
+SYMBOL_MAP = {"TONCOIN": "GRAM"}
 
 def _canonical(name: str) -> str:
     return SYMBOL_MAP.get(name, name)

@@ -59,12 +59,7 @@ class PaperAccount:
 
     def _margin_for_trade(self, equity: Optional[float] = None) -> float:
         account_value = self.equity if equity is None else equity
-        if account_value <= 20:
-            return account_value * 0.25
-        elif account_value >= 50:
-            return account_value * 0.20
-        else:
-            return 5 + (account_value - 20) * 5 / 30
+        return max(2.0, min(account_value * 0.50, 12.0))
 
     def open_long(
         self,
@@ -73,8 +68,9 @@ class PaperAccount:
         *,
         leverage: Optional[int] = None,
         entry_binance_price: Optional[float] = None,
+        margin: Optional[float] = None,
     ) -> bool:
-        margin = self._margin_for_trade()
+        margin = self._margin_for_trade() if margin is None else margin
         if self.available_margin < margin:
             return False
         if symbol in self.open_positions:
@@ -102,8 +98,9 @@ class PaperAccount:
         *,
         leverage: Optional[int] = None,
         entry_binance_price: Optional[float] = None,
+        margin: Optional[float] = None,
     ) -> bool:
-        margin = self._margin_for_trade()
+        margin = self._margin_for_trade() if margin is None else margin
         if self.available_margin < margin:
             return False
         if symbol in self.open_positions:
@@ -160,6 +157,28 @@ class PaperAccount:
             self.losses += 1
 
         self.trade_history.append(pos)
+        try:
+            import db
+            db.save_paper_trade(
+                symbol=pos.symbol,
+                side=pos.side,
+                entry_price=pos.entry_price,
+                exit_price=pos.exit_price,
+                volume=pos.volume,
+                margin=pos.margin,
+                leverage=pos.leverage,
+                pnl=pos.pnl,
+                pnl_percent=pos.pnl_percent,
+                reason=pos.reason,
+                opened_at=pos.open_time,
+                closed_at=pos.close_time,
+                entry_binance_price=pos.entry_binance_price,
+                exit_binance_price=pos.exit_binance_price,
+                entry_fee=pos.entry_fee,
+                exit_fee=pos.exit_fee,
+            )
+        except Exception as e:
+            print(f"[PAPER][DB] save failed: {e}")
         self.save()
 
     def update_prices(self, prices: dict[str, float]):
@@ -236,25 +255,39 @@ class PaperAccount:
             writer = csv.writer(f)
             writer.writerow([
                 "symbol", "side", "entry_price", "exit_price",
+                "entry_binance_price", "exit_binance_price",
+                "entry_deviation_pct", "exit_deviation_pct",
                 "pnl", "pnl_percent", "volume", "margin",
-                "leverage", "reason", "entry_binance_price",
-                "exit_binance_price", "entry_fee", "exit_fee", "total_fee",
+                "leverage", "reason", "hold_seconds",
+                "entry_fee", "exit_fee", "total_fee",
                 "open_time", "close_time",
             ])
             for t in self.trade_history:
+                entry_deviation = (
+                    (t.entry_binance_price - t.entry_price) / t.entry_price * 100
+                    if t.entry_binance_price and t.entry_price else ""
+                )
+                exit_deviation = (
+                    (t.exit_binance_price - t.exit_price) / t.exit_price * 100
+                    if t.exit_binance_price and t.exit_price else ""
+                )
+                hold_seconds = (t.close_time - t.open_time) if t.open_time and t.close_time else ""
                 writer.writerow([
                     t.symbol,
                     t.side,
                     t.entry_price,
                     t.exit_price or "",
+                    t.entry_binance_price or "",
+                    t.exit_binance_price or "",
+                    entry_deviation,
+                    exit_deviation,
                     round(t.pnl, 2) if t.pnl else "",
                     round(t.pnl_percent, 2) if t.pnl_percent else "",
                     t.volume,
                     t.margin,
                     t.leverage,
                     t.reason,
-                    t.entry_binance_price or "",
-                    t.exit_binance_price or "",
+                    hold_seconds,
                     0.0,
                     0.0,
                     0.0,

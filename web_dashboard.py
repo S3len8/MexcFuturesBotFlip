@@ -23,17 +23,17 @@ from bot.paper_trading import PaperAccount, MARGIN_PER_TRADE, LEVERAGE, INITIAL_
 BINANCE_API = "https://fapi.binance.com"
 POLL_INTERVAL = 1.0
 ENTRY_THRESHOLDS = {
-    "TON": 0.0003,    # 0.03% — 85.6% winrate, ~800 сделок/день
+    "GRAM": 0.0003,
     "ASTER": 0.0003,  # 0.03% — 87.3% winrate, ~200 сделок/день
-    "TAO": 0.0005,    # 0.05% — 70.7% winrate, ~175 сделок/день
-    "BCH": 0.0005,    # 0.05% — тест
+    "TAO": 0.0008,    # stricter: high volume but weaker historical winrate
+    "BCH": 0.0010,    # cautious: modest edge in historical export
 }
 DEFAULT_ENTRY_THRESHOLD = 0.001  # 0.1% для остальных монет
 CLOSE_THRESHOLD = 0.0002
-STALE_TIMEOUT = 180
+STALE_TIMEOUT = 60
 MAX_SPREAD_PCT = 0.5
 SPREAD_REFRESH_INTERVAL = 10
-SIGNAL_COOLDOWN = 11  # секунд между сигналами по одной монете
+SIGNAL_COOLDOWN = 20
 
 TRADING_COINS_FILE = Path(__file__).parent / "trading_coins.json"
 SETTINGS_FILE = Path(__file__).parent / "settings.json"
@@ -66,11 +66,14 @@ def save_trading_coins(coins: list[str]):
 
 
 DEFAULT_SETTINGS = {
-    "margin_fraction": 0.25,
+    "margin_fraction": 0.50,
     "target_leverage": 50,
     "max_trades_per_day": 5000,
     "fee_kill_switch": True,
-    "stale_timeout_sec": 180,
+    "stale_timeout_sec": 60,
+    "session_order_limit": 12000,
+    "max_orders_per_hour": 360,
+    "max_margin_usdt": 12,
 }
 
 
@@ -96,7 +99,7 @@ DEFAULT_PAPER_SETTINGS = {
     "leverage": 50,
     "stop_loss_pct": -5.0,
     "take_profit_pct": 5.0,
-    "stale_timeout_sec": 180,
+    "stale_timeout_sec": 60,
 }
 
 
@@ -137,7 +140,7 @@ NON_CRYPTO = {
 }
 
 
-SYMBOL_MAP = {"TONCOIN": "TON"}
+SYMBOL_MAP = {"TONCOIN": "GRAM"}
 MEXC_NAME = {v: k for k, v in SYMBOL_MAP.items()}
 
 def _canonical(name: str) -> str:
@@ -224,6 +227,8 @@ _cache = {
     "coins": [],
     "mexc_prices": {},
     "fee_kill": {"triggered": False, "reason": ""},
+    "session_orders": 0,
+    "orders_last_hour": 0,
     "updated_at": "",
 }
 _updater_thread: threading.Thread | None = None
@@ -240,6 +245,49 @@ _paper_daily_trades = 0
 _paper_daily_trades_date = datetime.now(timezone.utc).date()
 _fee_kill_triggered = False
 _fee_kill_reason = ""
+_session_order_count = 0
+_real_order_times_hour: deque = deque()
+
+ENTRY_THRESHOLDS.update({
+    "GRAM": 0.0003,
+    "TAO": 0.0008,
+    "BCH": 0.0010,
+})
+SYMBOL_MAP["GRAM"] = "GRAM"
+MEXC_NAME = {v: k for k, v in SYMBOL_MAP.items()}
+
+SESSION_ORDER_LIMIT = 12000
+MAX_ORDERS_PER_HOUR = 360
+MAX_MARGIN_USDT = 12.0
+MIN_MARGIN_USDT = 2.0
+
+COIN_MARGIN_MULTIPLIER = {
+    "GRAM": 1.0,
+    "ASTER": 1.0,
+    "TAO": 1.0,
+    "BCH": 1.0,
+}
+
+STRATEGY_COIN_PRIORITY = {
+    "GRAM": 0,
+    "ASTER": 1,
+    "TAO": 2,
+    "BCH": 3,
+}
+
+COIN_STALE_TIMEOUTS = {
+    "TAO": 35,
+    "GRAM": 45,
+    "BCH": 60,
+    "ASTER": 75,
+}
+DEFAULT_SETTINGS.update({
+    "margin_fraction": 0.50,
+    "session_order_limit": SESSION_ORDER_LIMIT,
+    "max_orders_per_hour": MAX_ORDERS_PER_HOUR,
+    "max_margin_usdt": MAX_MARGIN_USDT,
+})
+_settings = load_settings()
 
 
 def _calc_margin(equity: float) -> float:
@@ -249,6 +297,73 @@ def _calc_margin(equity: float) -> float:
         return equity * 0.20
     else:
         return 5 + (equity - 20) * 5 / 30
+
+
+def _coin_stale_timeout(coin: str, settings: dict | None = None) -> int:
+    base = int((settings or {}).get("stale_timeout_sec", STALE_TIMEOUT))
+    return COIN_STALE_TIMEOUTS.get(_canonical(coin).upper(), base)
+
+
+def _active_hourly_order_count(now: float | None = None) -> int:
+    now = time.time() if now is None else now
+    while _real_order_times_hour and _real_order_times_hour[0] < now - 3600:
+        _real_order_times_hour.popleft()
+    return len(_real_order_times_hour)
+
+
+def _record_real_order():
+    global _session_order_count
+    _session_order_count += 1
+    _real_order_times_hour.append(time.time())
+
+
+def _reset_order_budget():
+    global _session_order_count
+    _session_order_count = 0
+    _real_order_times_hour.clear()
+
+
+def _can_open_by_order_budget(settings: dict) -> tuple[bool, str]:
+    session_limit = int(settings.get("session_order_limit", SESSION_ORDER_LIMIT))
+    hourly_limit = int(settings.get("max_orders_per_hour", MAX_ORDERS_PER_HOUR))
+    if _session_order_count + 2 > session_limit:
+        return False, f"session order limit {session_limit}"
+    hourly_count = _active_hourly_order_count()
+    if hourly_count + 2 > hourly_limit:
+        return False, f"hourly order limit {hourly_limit}"
+    return True, ""
+
+
+def _calc_dynamic_margin(equity: float, coin: str, deviation_abs: float,
+                         threshold: float, spread_pct: float | None,
+                         settings: dict) -> float:
+    margin_fraction = settings.get("margin_fraction", 0.50)
+    max_margin = settings.get("max_margin_usdt", MAX_MARGIN_USDT)
+    base = min(equity * margin_fraction, max_margin)
+    base = max(MIN_MARGIN_USDT, base)
+
+    canonical = _canonical(coin).upper()
+    size = base * COIN_MARGIN_MULTIPLIER.get(canonical, 0.5)
+
+    if spread_pct is not None:
+        if spread_pct >= 0.35:
+            size *= 0.50
+        elif spread_pct >= 0.20:
+            size *= 0.75
+
+    return max(MIN_MARGIN_USDT, min(size, max_margin, equity * margin_fraction))
+
+
+def _strategy_coin_sort_key(coin: str, mexc: dict, binance: dict) -> tuple[float, float, str]:
+    canonical = _canonical(coin).upper()
+    priority = STRATEGY_COIN_PRIORITY.get(canonical, 99)
+    threshold = ENTRY_THRESHOLDS.get(canonical, DEFAULT_ENTRY_THRESHOLD)
+    m_price = mexc.get(coin)
+    b_price = binance.get(f"{canonical}USDT")
+    strength = 0.0
+    if m_price and b_price and threshold > 0:
+        strength = abs((b_price - m_price) / m_price) / threshold
+    return (priority, -strength, coin)
 
 
 def _can_open_trade(times: deque) -> bool:
@@ -405,10 +520,10 @@ def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[str], 
     margin_fraction = s.get("margin_fraction", 0.25)
     target_leverage = s.get("target_leverage", 0)
     max_trades = s.get("max_trades_per_day", 100)
-    stale_timeout = s.get("stale_timeout_sec", STALE_TIMEOUT)
 
     missing_prices = 0
-    for coin in coins:
+    strategy_coins = sorted(coins, key=lambda c: _strategy_coin_sort_key(c, mexc, binance))
+    for coin in strategy_coins:
         m_price = mexc.get(coin)
         b_price = binance.get(f"{_canonical(coin)}USDT")
         if not m_price:
@@ -422,6 +537,7 @@ def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[str], 
         if in_pos:
             ot = _position_open_time.get(coin, 0)
             age = now_ts - ot if ot else 0
+            stale_timeout = _coin_stale_timeout(coin, s)
             conv_ready = bool(b_price) and abs(deviation) < CLOSE_THRESHOLD
             stale_ready = ot and age >= stale_timeout
 
@@ -478,10 +594,14 @@ def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[str], 
                 continue
             if _fee_kill_triggered:
                 continue
+            budget_ok, budget_reason = _can_open_by_order_budget(s)
+            if not budget_ok:
+                print(f"[TRADE] SKIP {coin}: {budget_reason}")
+                continue
             if not _can_open_trade(_real_trade_times):
                 print(f"[TRADE] SKIP {coin}: ліміт {MAX_TRADES_PER_SECOND} угод/сек")
                 continue
-            margin = _calc_margin(equity)
+            margin = _calc_dynamic_margin(equity, coin, abs(deviation), threshold, spread_pct, s)
             max_lev = get_max_leverage(sym)
             if target_leverage and target_leverage > 0:
                 leverage = min(target_leverage, max_lev)
@@ -496,6 +616,7 @@ def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[str], 
                 label = "LONG" if deviation > 0 else "SHORT"
                 resp = submit_order(sym, side, vol, m_price, order_type=4, leverage=leverage)
                 if resp.get("success"):
+                    _record_real_order()
                     entry_fee = _fee_from_order_response(resp)
                     _position_entry[coin] = {
                         "entry_price": m_price,
@@ -563,6 +684,7 @@ def _do_close(coin: str, price: float, binance_price: float, reason: str):
                 )
 
                 if close_resp.get("success"):
+                    _record_real_order()
                     exit_fee = _fee_from_order_response(close_resp)
                     _trade_stats["total"] += 1
                     if pnl >= 0:
@@ -629,6 +751,7 @@ def _close_all_real_positions():
                 position_id=p["positionId"],
             )
             if resp.get("success"):
+                _record_real_order()
                 closed += 1
                 print(f"[STOP] Закрито {sym} при зупинці")
             else:
@@ -721,7 +844,7 @@ def paper_run_trading(mexc_prices, binance_prices, coins):
             account.close_position(coin, m, f"take-profit {change_pct:.1f}%", exit_binance_price=b)
             closed_this_cycle.add(coin)
             continue
-        stale_timeout = _paper_settings.get("stale_timeout_sec", STALE_TIMEOUT)
+        stale_timeout = _coin_stale_timeout(coin, _paper_settings)
         if stale_timeout and age >= stale_timeout:
             account.close_position(coin, m, f"stale {age:.0f}s", exit_binance_price=b)
             closed_this_cycle.add(coin)
@@ -729,7 +852,8 @@ def paper_run_trading(mexc_prices, binance_prices, coins):
     # New entries
     max_trades = _settings.get("max_trades_per_day", 100)
     target_leverage = _paper_settings.get("leverage", _settings.get("target_leverage", 50))
-    for coin in coins:
+    strategy_coins = sorted(coins, key=lambda c: _strategy_coin_sort_key(c, mexc_prices, binance_prices))
+    for coin in strategy_coins:
         if _trading_coins and coin.upper() not in _trading_coins and _canonical(coin).upper() not in _trading_coins:
             continue
         b = binance_prices.get(f"{_canonical(coin)}USDT")
@@ -770,17 +894,18 @@ def paper_run_trading(mexc_prices, binance_prices, coins):
         max_lev = get_max_leverage(sym)
         leverage = min(target_leverage, max_lev) if target_leverage and target_leverage > 0 else min(50, max_lev)
         leverage = max(1, leverage)
+        margin = _calc_dynamic_margin(account.equity, coin, abs(deviation), threshold, spread_pct, _settings)
         opened = False
         if deviation >= threshold:
-            opened = account.open_long(coin, m, leverage=leverage, entry_binance_price=b)
+            opened = account.open_long(coin, m, leverage=leverage, entry_binance_price=b, margin=margin)
             label = "LONG"
         else:
-            opened = account.open_short(coin, m, leverage=leverage, entry_binance_price=b)
+            opened = account.open_short(coin, m, leverage=leverage, entry_binance_price=b, margin=margin)
             label = "SHORT"
         if opened:
             _paper_last_signal_time[coin] = now_ts
             _paper_daily_trades += 1
-            print(f"[PAPER] ENTER {label} {coin} | dev={deviation*100:+.4f}% | threshold={threshold*100:.3f}% | MEXC={m} | fee=0")
+            print(f"[PAPER] ENTER {label} {coin} | dev={deviation*100:+.4f}% | threshold={threshold*100:.3f}% | margin=${margin:.2f} | MEXC={m} | fee=0")
 
 
 def update_cache():
@@ -981,6 +1106,8 @@ def update_cache():
                 "mexc_prices": mexc_prices,
                 "trading_coins": _trading_coins,
                 "daily_trades": _daily_trades,
+                "session_orders": _session_order_count,
+                "orders_last_hour": _active_hourly_order_count(),
                 "settings": _settings,
                 "fee_kill": {"triggered": _fee_kill_triggered, "reason": _fee_kill_reason},
                 "updated_at": datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
@@ -1031,6 +1158,8 @@ def update_cache():
                             "volume": t.volume,
                             "entry_binance_price": t.entry_binance_price,
                             "exit_binance_price": t.exit_binance_price,
+                            "entry_deviation_pct": round((t.entry_binance_price - t.entry_price) / t.entry_price * 100, 4) if t.entry_binance_price and t.entry_price else None,
+                            "exit_deviation_pct": round((t.exit_binance_price - t.exit_price) / t.exit_price * 100, 4) if t.exit_binance_price and t.exit_price else None,
                             "entry_fee": 0.0,
                             "exit_fee": 0.0,
                             "total_fee": 0.0,
@@ -1114,6 +1243,7 @@ async def trading_start():
         return JSONResponse({"success": False, "error": "WEB_TOKEN не налаштований. Перевір .env"})
     # Встановлюємо плече у фоні — не блокуємо відповідь
     threading.Thread(target=_bg_setup_leverage, daemon=True).start()
+    _reset_order_budget()
     _trading_enabled = True
     _cache["trading"] = True
     _cache["bot_status"] = "running"
@@ -1322,23 +1452,34 @@ async def paper_trades_csv():
     w = csv.writer(output)
     w.writerow([
         "symbol", "side", "entry_price", "exit_price",
+        "entry_binance_price", "exit_binance_price",
+        "entry_deviation_pct", "exit_deviation_pct",
         "pnl", "pnl_percent", "volume", "margin",
-        "leverage", "reason", "entry_binance_price",
-        "exit_binance_price", "entry_fee", "exit_fee", "total_fee",
+        "leverage", "reason", "hold_seconds", "entry_fee", "exit_fee", "total_fee",
         "open_time", "close_time",
     ])
     for t in _paper_account.trade_history:
+        entry_deviation = (t.entry_binance_price - t.entry_price) / t.entry_price * 100 if t.entry_binance_price and t.entry_price else ""
+        exit_deviation = (t.exit_binance_price - t.exit_price) / t.exit_price * 100 if t.exit_binance_price and t.exit_price else ""
+        hold_seconds = (t.close_time - t.open_time) if t.open_time and t.close_time else ""
         w.writerow([
             t.symbol, t.side, t.entry_price, t.exit_price or "",
+            t.entry_binance_price or "", t.exit_binance_price or "",
+            entry_deviation, exit_deviation,
             round(t.pnl, 2) if t.pnl else "", round(t.pnl_percent, 2) if t.pnl_percent else "",
             t.volume, t.margin, t.leverage, t.reason,
-            t.entry_binance_price or "", t.exit_binance_price or "",
-            0.0, 0.0, 0.0,
+            hold_seconds, 0.0, 0.0, 0.0,
             datetime.fromtimestamp(t.open_time).strftime("%Y-%m-%d %H:%M:%S") if t.open_time else "",
             datetime.fromtimestamp(t.close_time).strftime("%Y-%m-%d %H:%M:%S") if t.close_time else "",
         ])
     return Response(output.getvalue(), media_type="text/csv",
                     headers={"Content-Disposition": "attachment; filename=paper_trades.csv"})
+
+
+@app.get("/api/paper/db_history")
+async def api_paper_db_history(limit: int = 500):
+    trades = db.get_paper_trade_history(limit=min(limit, 5000))
+    return JSONResponse({"trades": trades})
 
 
 @app.get("/api/trades/csv")

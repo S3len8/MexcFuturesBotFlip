@@ -16,7 +16,7 @@ COINS = [
     "ATOM",
     "TAO",
     "ASTR",
-    "TON",
+    "GRAM",
 ]
 
 

@@ -12,10 +12,10 @@ load_dotenv()
 
 BINANCE_API = "https://fapi.binance.com"
 ENTRY_THRESHOLDS = {
-    "TON": 0.0003,
+    "GRAM": 0.0003,
     "ASTER": 0.0003,
-    "TAO": 0.0005,
-    "BCH": 0.0005,
+    "TAO": 0.0008,
+    "BCH": 0.0007,
 }
 DEFAULT_ENTRY_THRESHOLD = 0.001
 POLL_INTERVAL = 1.5
@@ -62,7 +62,7 @@ def render_dashboard(mexc_prices: dict, binance_prices: dict):
           f"Losses: {account.losses}  |  "
           f"Winrate: {(account.wins/account.total_trades*100) if account.total_trades else 0:.1f}%")
     print(f"  Config: ${MARGIN_PER_TRADE} margin | {LEVERAGE}x leverage | "
-          f"пороги: TON/ASTER=0.03% TAO/BCH=0.05% інші=0.1%")
+          f"thresholds: GRAM/ASTER=0.03% TAO=0.08% BCH=0.07% other=0.1%")
     print(f"{'='*70}")
     print(f"  {'Symbol':<8} {'Binance':<12} {'MEXC':<12} {'Dev%':<8} {'Pos':<8}")
     print(f"  {'-'*48}")
@@ -143,7 +143,7 @@ def run():
     print(f"  Starting balance: ${INITIAL_BALANCE}")
     print(f"  Margin per trade: ${MARGIN_PER_TRADE}")
     print(f"  Leverage: {LEVERAGE}x")
-    print(f"  Thresholds: TON/ASTER=0.03% TAO/BCH=0.05% інші=0.1%")
+    print(f"  Thresholds: GRAM/ASTER=0.03% TAO=0.08% BCH=0.07% other=0.1%")
     print(f"  Close threshold: {CLOSE_THRESHOLD*100}%")
     print(f"  Coins: {len(COINS)}")
     print(f"{'='*70}")

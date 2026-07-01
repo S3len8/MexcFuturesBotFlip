@@ -1,5 +1,10 @@
 {
-  "margin_fraction": 0.25,
+  "margin_fraction": 0.5,
   "target_leverage": 50,
-  "max_trades_per_day": 5000
+  "max_trades_per_day": 5000,
+  "fee_kill_switch": true,
+  "stale_timeout_sec": 60,
+  "session_order_limit": 12000,
+  "max_orders_per_hour": 360,
+  "max_margin_usdt": 12
 }

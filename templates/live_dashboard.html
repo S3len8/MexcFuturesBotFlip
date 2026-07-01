@@ -634,6 +634,8 @@ td.open-status.closed { background: rgba(156,163,175,0.15); color: #9CA3AF; }
         <th>Вхід</th>
         <th>Вихід</th>
         <th>Маржа</th>
+        <th>Delta In</th>
+        <th>Delta Out</th>
         <th>PnL ($)</th>
         <th>PnL %</th>
         <th>Причина</th>
@@ -1249,7 +1251,7 @@ function renderPaperPositionsGrid(positions) {
 function renderPaperTradeHistory(trades) {
   const tbody = document.getElementById('paperTradesTable');
   if (!trades.length) {
-    tbody.innerHTML = '<tr><td colspan="10" class="empty-state" style="padding:40px;text-align:center;color:#9CA3AF">Немає закритих paper угод</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="12" class="empty-state" style="padding:40px;text-align:center;color:#9CA3AF">Немає закритих paper угод</td></tr>';
     return;
   }
   tbody.innerHTML = trades.map(t => {
@@ -1277,6 +1279,8 @@ function renderPaperTradeHistory(trades) {
       <td>$${fmt(t.entry_price, 4)}</td>
       <td>$${fmt(t.exit_price, 4)}</td>
       <td>$${fmt(t.margin, 2)}</td>
+      <td class="${(t.entry_deviation_pct || 0) >= 0 ? 'positive' : 'negative'}">${t.entry_deviation_pct == null ? '-' : (t.entry_deviation_pct >= 0 ? '+' : '') + fmt(t.entry_deviation_pct, 4) + '%'}</td>
+      <td class="${(t.exit_deviation_pct || 0) >= 0 ? 'positive' : 'negative'}">${t.exit_deviation_pct == null ? '-' : (t.exit_deviation_pct >= 0 ? '+' : '') + fmt(t.exit_deviation_pct, 4) + '%'}</td>
       <td class="${pnlClass}">${t.pnl >= 0 ? '+' : ''}$${Math.abs(t.pnl) < 0.01 ? Number(t.pnl).toFixed(4) : fmt(t.pnl, 2)}</td>
       <td class="${pnlClass}">${t.pnl_percent >= 0 ? '+' : ''}${Math.abs(t.pnl_percent) < 0.01 ? Number(t.pnl_percent).toFixed(4) : fmt(t.pnl_percent, 2)}%</td>
       <td style="font-size:12px;color:#9CA3AF">${t.reason || '-'}</td>
