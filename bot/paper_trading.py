@@ -13,8 +13,8 @@ DATA_FILE = str(Path(__file__).parent.parent / "paper_trades.json")
 INITIAL_BALANCE = 20.0
 MARGIN_PER_TRADE = 5.0
 LEVERAGE = 50
-STALE_TIMEOUT = 180      # close if position held > 180s without convergence
-MAX_HOLD_TIME = 180      # approx. historical p90 hold time from MEXC exports
+STALE_TIMEOUT = 180      # close if position held too long without convergence
+MAX_HOLD_TIME = 180
 STOP_LOSS_PCT = -5.0     # close if P&L drops below this %
 TAKE_PROFIT_PCT = 5.0    # close if P&L exceeds this %
 
@@ -174,14 +174,14 @@ class PaperAccount:
                 change = (pos.entry_price - cur) / pos.entry_price
             unrealized += pos.margin * pos.leverage * change
         self.equity = self.balance + unrealized
-        self._last_mexc_prices = dict(prices)
+        self._last_mexc_prices.update({sym: price for sym, price in prices.items() if price})
 
     def close_stale_positions(self, prices: dict[str, float]):
         now = time.time()
         for sym, pos in list(self.open_positions.items()):
             cur = prices.get(sym) or pos.entry_price
             age = now - pos.open_time
-            if age > STALE_TIMEOUT:
+            if age >= STALE_TIMEOUT:
                 self.close_position(sym, cur, f"stale {int(age)}s")
 
     def close_tp_sl(self, prices: dict[str, float]):
@@ -200,7 +200,7 @@ class PaperAccount:
                 if change_pct >= TAKE_PROFIT_PCT:
                     self.close_position(sym, cur, f"take-profit {change_pct:.1f}%")
                     continue
-            if age > MAX_HOLD_TIME:
+            if age >= MAX_HOLD_TIME:
                 self.close_position(sym, cur or pos.entry_price, f"max-hold {int(age)}s")
 
     def get_unrealized_pnl(self, prices: dict[str, float]) -> float:

@@ -678,6 +678,10 @@ td.open-status.closed { background: rgba(156,163,175,0.15); color: #9CA3AF; }
         <label style="font-size:12px;color:#9CA3AF;display:block;margin-bottom:4px">Take-profit (%)</label>
         <input type="number" id="psTakeProfit" step="0.5" min="0" max="50" style="width:100%;background:#0B0F19;color:#F3F4F6;border:1px solid #1F2937;border-radius:8px;padding:10px 12px;font-family:'Inter',sans-serif;font-size:14px;outline:none">
       </div>
+      <div>
+        <label style="font-size:12px;color:#9CA3AF;display:block;margin-bottom:4px">Stale timeout (sec)</label>
+        <input type="number" id="psStaleTimeout" step="30" min="60" max="7200" style="width:100%;background:#0B0F19;color:#F3F4F6;border:1px solid #1F2937;border-radius:8px;padding:10px 12px;font-family:'Inter',sans-serif;font-size:14px;outline:none">
+      </div>
     </div>
     <div style="display:flex;gap:8px;justify-content:flex-end">
       <button class="modal-btn cancel" id="paperSettingsCancel">Скасувати</button>
@@ -728,6 +732,10 @@ td.open-status.closed { background: rgba(156,163,175,0.15); color: #9CA3AF; }
       <div>
         <label style="font-size:12px;color:#9CA3AF;display:block;margin-bottom:4px">Макс. угод на день</label>
         <input type="number" id="sMaxTrades" step="1" min="1" max="10000" style="width:100%;background:#0B0F19;color:#F3F4F6;border:1px solid #1F2937;border-radius:8px;padding:10px 12px;font-family:'Inter',sans-serif;font-size:14px;outline:none">
+      </div>
+      <div>
+        <label style="font-size:12px;color:#9CA3AF;display:block;margin-bottom:4px">Stale timeout (sec)</label>
+        <input type="number" id="sStaleTimeout" step="30" min="60" max="7200" style="width:100%;background:#0B0F19;color:#F3F4F6;border:1px solid #1F2937;border-radius:8px;padding:10px 12px;font-family:'Inter',sans-serif;font-size:14px;outline:none">
       </div>
     </div>
     <div style="display:flex;gap:8px;justify-content:flex-end">
@@ -863,7 +871,8 @@ function renderPositionsGrid(positions, prices) {
     const sideClass = p.side === 'LONG' ? 'long' : 'short';
     const pnlPercent = p.pnl_percent || 0;
     // Progress bar — how far to exit conditions (15s stale)
-    const ageRatio = Math.min((p.age || 0) / 15, 1);
+    const staleTimeout = (window._lastSettings && window._lastSettings.stale_timeout_sec) || 180;
+    const ageRatio = Math.min((p.age || 0) / staleTimeout, 1);
     const progClass = pnlPercent >= 0 ? 'positive' : 'negative';
     return `<div class="position-card">
       <div class="position-card-header">
@@ -1078,6 +1087,7 @@ document.getElementById('settingsBtn').addEventListener('click', () => {
   document.getElementById('sMargin').value = s.margin_fraction ?? 0.25;
   document.getElementById('sLeverage').value = s.target_leverage || '';
   document.getElementById('sMaxTrades').value = s.max_trades_per_day ?? 100;
+  document.getElementById('sStaleTimeout').value = s.stale_timeout_sec ?? 180;
   document.getElementById('settingsModal').classList.add('active');
 });
 document.getElementById('settingsModalCancel').addEventListener('click', () => {
@@ -1088,6 +1098,7 @@ document.getElementById('settingsModalSave').addEventListener('click', async () 
     margin_fraction: parseFloat(document.getElementById('sMargin').value) || 0.25,
     target_leverage: parseInt(document.getElementById('sLeverage').value) || 0,
     max_trades_per_day: parseInt(document.getElementById('sMaxTrades').value) || 100,
+    stale_timeout_sec: parseInt(document.getElementById('sStaleTimeout').value) || 180,
   };
   try {
     const r = await fetch('/api/settings', {
@@ -1196,7 +1207,8 @@ function renderPaperPositionsGrid(positions) {
   grid.innerHTML = positions.map(p => {
     const pnlClass = p.pnl >= 0 ? 'positive' : 'negative';
     const sideClass = p.side === 'LONG' ? 'long' : 'short';
-    const ageRatio = Math.min((p.age || 0) / 15, 1);
+    const paperStaleTimeout = (window._lastPaperSettings && window._lastPaperSettings.stale_timeout_sec) || 180;
+    const ageRatio = Math.min((p.age || 0) / paperStaleTimeout, 1);
     return `<div class="position-card">
       <div class="position-card-header">
         <div>
@@ -1298,6 +1310,7 @@ document.getElementById('paperSettingsBtn').addEventListener('click', () => {
   document.getElementById('psLeverage').value = s.leverage ?? 50;
   document.getElementById('psStopLoss').value = s.stop_loss_pct ?? -5;
   document.getElementById('psTakeProfit').value = s.take_profit_pct ?? 5;
+  document.getElementById('psStaleTimeout').value = s.stale_timeout_sec ?? 180;
   document.getElementById('paperSettingsModal').classList.add('active');
 });
 document.getElementById('paperSettingsCancel').addEventListener('click', () => {
@@ -1309,6 +1322,7 @@ document.getElementById('paperSettingsSave').addEventListener('click', async () 
     leverage: parseInt(document.getElementById('psLeverage').value) || 50,
     stop_loss_pct: parseFloat(document.getElementById('psStopLoss').value) || -5,
     take_profit_pct: parseFloat(document.getElementById('psTakeProfit').value) || 5,
+    stale_timeout_sec: parseInt(document.getElementById('psStaleTimeout').value) || 180,
   };
   try {
     const r = await fetch('/api/paper/settings', {

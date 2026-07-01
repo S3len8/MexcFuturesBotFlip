@@ -70,6 +70,7 @@ DEFAULT_SETTINGS = {
     "target_leverage": 50,
     "max_trades_per_day": 5000,
     "fee_kill_switch": True,
+    "stale_timeout_sec": 180,
 }
 
 
@@ -95,6 +96,7 @@ DEFAULT_PAPER_SETTINGS = {
     "leverage": 50,
     "stop_loss_pct": -5.0,
     "take_profit_pct": 5.0,
+    "stale_timeout_sec": 180,
 }
 
 
@@ -118,6 +120,8 @@ def _apply_paper_settings(s: dict):
     pt.LEVERAGE = s["leverage"]
     pt.STOP_LOSS_PCT = s["stop_loss_pct"]
     pt.TAKE_PROFIT_PCT = s["take_profit_pct"]
+    pt.STALE_TIMEOUT = s["stale_timeout_sec"]
+    pt.MAX_HOLD_TIME = s["stale_timeout_sec"]
 
 
 _paper_settings = load_paper_settings()
@@ -401,24 +405,25 @@ def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[str], 
     margin_fraction = s.get("margin_fraction", 0.25)
     target_leverage = s.get("target_leverage", 0)
     max_trades = s.get("max_trades_per_day", 100)
+    stale_timeout = s.get("stale_timeout_sec", STALE_TIMEOUT)
 
     missing_prices = 0
     for coin in coins:
         m_price = mexc.get(coin)
         b_price = binance.get(f"{_canonical(coin)}USDT")
-        if not m_price or not b_price:
+        if not m_price:
             missing_prices += 1
             continue
 
-        deviation = (b_price - m_price) / m_price
+        deviation = (b_price - m_price) / m_price if b_price else 0
         dev_pct = deviation * 100
         in_pos = coin in pos_set
 
         if in_pos:
             ot = _position_open_time.get(coin, 0)
             age = now_ts - ot if ot else 0
-            conv_ready = abs(deviation) < CLOSE_THRESHOLD
-            stale_ready = ot and age > STALE_TIMEOUT
+            conv_ready = bool(b_price) and abs(deviation) < CLOSE_THRESHOLD
+            stale_ready = ot and age >= stale_timeout
 
             # TP/SL check
             entry_info = _position_entry.get(coin, {})
@@ -444,7 +449,7 @@ def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[str], 
                 _do_close(coin, m_price, b_price, reason)
 
         threshold = ENTRY_THRESHOLDS.get(_canonical(coin).upper(), DEFAULT_ENTRY_THRESHOLD)
-        if abs(deviation) >= threshold and not in_pos:
+        if b_price and abs(deviation) >= threshold and not in_pos:
             if _trading_coins and coin.upper() not in _trading_coins and _canonical(coin).upper() not in _trading_coins:
                 continue
             # Per-coin cooldown between signals
@@ -568,9 +573,10 @@ def _do_close(coin: str, price: float, binance_price: float, reason: str):
                     entry_info = _position_entry.pop(coin, {})
                     e_binance = entry_info.get("entry_binance") or 0
                     entry_fee = entry_info.get("entry_fee") or 0.0
+                    exit_binance_text = f"{binance_price:.4f}" if binance_price else "-"
                     print(f"[EXIT] CLOSE {side_str} {coin} | {reason} | "
                           f"MEXC: {entry_price:.4f} -> {price:.4f} | "
-                          f"BINANCE: {e_binance:.4f} -> {binance_price:.4f} | "
+                          f"BINANCE: {e_binance:.4f} -> {exit_binance_text} | "
                           f"dev={((price-entry_price)/entry_price*100):+.4f}% | "
                           f"PnL={pnl:+.2f}$ held={time_held:.0f}s vol={volume}")
 
@@ -687,11 +693,11 @@ def paper_run_trading(mexc_prices, binance_prices, coins):
     # Convergence close
     for coin in list(account.open_positions.keys()):
         b = binance_prices.get(f"{_canonical(coin)}USDT")
-        m = mexc_prices.get(coin)
-        if not b or not m:
+        m = mexc_prices.get(coin) or account._last_mexc_prices.get(coin)
+        if not m:
             continue
-        dev = abs((b - m) / m)
-        if dev < CLOSE_THRESHOLD:
+        dev = abs((b - m) / m) if b else None
+        if dev is not None and dev < CLOSE_THRESHOLD:
             print(f"[PAPER] CLOSE {coin} — convergence | dev={dev*100:.4f}%")
             account.close_position(coin, m, "convergence", exit_binance_price=b)
             closed_this_cycle.add(coin)
@@ -710,10 +716,13 @@ def paper_run_trading(mexc_prices, binance_prices, coins):
         if change_pct <= stop_loss_pct:
             account.close_position(coin, m, f"stop-loss {change_pct:.1f}%", exit_binance_price=b)
             closed_this_cycle.add(coin)
+            continue
         elif change_pct >= take_profit_pct:
             account.close_position(coin, m, f"take-profit {change_pct:.1f}%", exit_binance_price=b)
             closed_this_cycle.add(coin)
-        elif age > STALE_TIMEOUT:
+            continue
+        stale_timeout = _paper_settings.get("stale_timeout_sec", STALE_TIMEOUT)
+        if stale_timeout and age >= stale_timeout:
             account.close_position(coin, m, f"stale {age:.0f}s", exit_binance_price=b)
             closed_this_cycle.add(coin)
 

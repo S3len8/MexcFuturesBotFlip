@@ -1,9 +1,9 @@
 {
   "balance": 22.08047533848456,
-  "margin_used": 5.348934924293881,
-  "total_trades": 117,
+  "margin_used": -2.6645352591003757e-15,
+  "total_trades": 118,
   "wins": 54,
-  "losses": 63,
+  "losses": 64,
   "trades": [
     {
       "symbol": "BCH",
@@ -2227,6 +2227,25 @@
       "exit_fee": 0.0,
       "total_fee": 0.0,
       "reason": "convergence"
+    },
+    {
+      "symbol": "BCH",
+      "side": "SHORT",
+      "entry_price": 199.51,
+      "margin": 5.348934924293884,
+      "leverage": 50,
+      "volume": 134.0,
+      "open_time": 1782863543.430122,
+      "entry_binance_price": 199.21,
+      "close_time": 1782864631.8445928,
+      "exit_price": 199.51,
+      "exit_binance_price": null,
+      "pnl": 0.0,
+      "pnl_percent": 0.0,
+      "entry_fee": 0.0,
+      "exit_fee": 0.0,
+      "total_fee": 0.0,
+      "reason": "bot stopped"
     }
   ]
 }
