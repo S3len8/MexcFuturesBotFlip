@@ -41,7 +41,12 @@ class PaperPosition:
 
 
 class PaperAccount:
-    def __init__(self):
+    def __init__(self, data_file: str = DATA_FILE, persist_db: bool = True,
+                 db_save_func: str = "save_paper_trade", db_extra: dict | None = None):
+        self.data_file = data_file
+        self.persist_db = persist_db
+        self.db_save_func = db_save_func
+        self.db_extra = db_extra or {}
         self.balance = INITIAL_BALANCE
         self.equity = INITIAL_BALANCE
         self.margin_used = 0.0
@@ -157,28 +162,31 @@ class PaperAccount:
             self.losses += 1
 
         self.trade_history.append(pos)
-        try:
-            import db
-            db.save_paper_trade(
-                symbol=pos.symbol,
-                side=pos.side,
-                entry_price=pos.entry_price,
-                exit_price=pos.exit_price,
-                volume=pos.volume,
-                margin=pos.margin,
-                leverage=pos.leverage,
-                pnl=pos.pnl,
-                pnl_percent=pos.pnl_percent,
-                reason=pos.reason,
-                opened_at=pos.open_time,
-                closed_at=pos.close_time,
-                entry_binance_price=pos.entry_binance_price,
-                exit_binance_price=pos.exit_binance_price,
-                entry_fee=pos.entry_fee,
-                exit_fee=pos.exit_fee,
-            )
-        except Exception as e:
-            print(f"[PAPER][DB] save failed: {e}")
+        if self.persist_db:
+            try:
+                import db
+                save_func = getattr(db, self.db_save_func)
+                save_func(
+                    symbol=pos.symbol,
+                    side=pos.side,
+                    entry_price=pos.entry_price,
+                    exit_price=pos.exit_price,
+                    volume=pos.volume,
+                    margin=pos.margin,
+                    leverage=pos.leverage,
+                    pnl=pos.pnl,
+                    pnl_percent=pos.pnl_percent,
+                    reason=pos.reason,
+                    opened_at=pos.open_time,
+                    closed_at=pos.close_time,
+                    entry_binance_price=pos.entry_binance_price,
+                    exit_binance_price=pos.exit_binance_price,
+                    entry_fee=pos.entry_fee,
+                    exit_fee=pos.exit_fee,
+                    **self.db_extra,
+                )
+            except Exception as e:
+                print(f"[PAPER][DB] save failed: {e}")
         self.save()
 
     def update_prices(self, prices: dict[str, float]):
@@ -244,12 +252,12 @@ class PaperAccount:
             "losses": self.losses,
             "trades": [asdict(t) for t in self.trade_history[-1000:]],
         }
-        with open(DATA_FILE, "w") as f:
+        with open(self.data_file, "w") as f:
             json.dump(data, f, indent=2, default=str)
         self._save_csv()
 
     def _save_csv(self):
-        csv_file = Path(DATA_FILE).parent / "paper_trades.csv"
+        csv_file = Path(self.data_file).with_suffix(".csv")
         import csv
         with open(csv_file, "w", newline="", encoding="utf-8") as f:
             writer = csv.writer(f)
@@ -281,8 +289,8 @@ class PaperAccount:
                     t.exit_binance_price or "",
                     entry_deviation,
                     exit_deviation,
-                    round(t.pnl, 2) if t.pnl else "",
-                    round(t.pnl_percent, 2) if t.pnl_percent else "",
+                    round(t.pnl, 2) if t.pnl is not None else "",
+                    round(t.pnl_percent, 4) if t.pnl_percent is not None else "",
                     t.volume,
                     t.margin,
                     t.leverage,
@@ -296,10 +304,10 @@ class PaperAccount:
                 ])
 
     def load(self):
-        if not os.path.exists(DATA_FILE):
+        if not os.path.exists(self.data_file):
             return
         try:
-            with open(DATA_FILE) as f:
+            with open(self.data_file) as f:
                 data = json.load(f)
             self.balance = data.get("balance", INITIAL_BALANCE)
             self.margin_used = data.get("margin_used", 0.0)

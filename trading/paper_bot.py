@@ -20,6 +20,7 @@ ENTRY_THRESHOLDS = {
 DEFAULT_ENTRY_THRESHOLD = 0.001
 POLL_INTERVAL = 1.5
 CLOSE_THRESHOLD = 0.0002
+MAX_OPEN_POSITIONS = 2
 
 account = PaperAccount()
 _prev_prices: dict[str, dict] = {}
@@ -120,6 +121,8 @@ def check_and_close_positions(mexc_prices: dict, binance_prices: dict):
 
 def check_and_open_positions(mexc_prices: dict, binance_prices: dict):
     for coin in COINS:
+        if len(account.open_positions) >= MAX_OPEN_POSITIONS:
+            break
         b = binance_prices.get(binance_symbol(coin))
         m = mexc_prices.get(coin)
         if not b or not m:
