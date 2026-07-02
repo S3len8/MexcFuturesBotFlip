@@ -121,6 +121,20 @@ PAPER2_SETTINGS = {
     "name": "paper2_stop_0_1",
     "stop_against_pct": 0.1,
 }
+PAPER2_OPTIMIZER = {
+    "enabled": True,
+    "recent_trades": 40,
+    "min_trades_for_rating": 6,
+    "ban_stop_streak": 3,
+    "ban_stop_rate_pct": 25.0,
+    "ban_loss_pnl": -1.0,
+    "ban_minutes": 45,
+    "strong_winrate": 60.0,
+    "strong_pnl": 1.0,
+    "strong_margin_multiplier": 1.5,
+    "weak_margin_multiplier": 0.5,
+    "max_margin_usdt": 18.0,
+}
 
 
 def load_paper_settings() -> dict:
@@ -270,6 +284,7 @@ _paper2_trade_times: deque = deque(maxlen=MAX_TRADES_PER_SECOND)
 _last_signal_time: dict[str, float] = {}
 _paper_last_signal_time: dict[str, float] = {}
 _paper2_last_signal_time: dict[str, float] = {}
+_paper2_auto_bans: dict[str, dict] = {}
 _paper_daily_trades = 0
 _paper_daily_trades_date = datetime.now(timezone.utc).date()
 _paper2_daily_trades = 0
@@ -847,8 +862,110 @@ def _paper_stop_against_price(pos, stop_against_pct: float) -> float:
     return pos.entry_price * (1 + stop_fraction)
 
 
-def _paper_cache_payload(account: PaperAccount, enabled: bool, settings: dict, mexc_prices: dict) -> dict:
+def _paper2_pair_key(symbol: str, side: str) -> str:
+    return f"{_canonical(symbol).upper()}:{side.upper()}"
+
+
+def _paper2_cleanup_bans(now_ts: float | None = None):
+    now_ts = time.time() if now_ts is None else now_ts
+    expired = [key for key, ban in _paper2_auto_bans.items() if ban.get("until", 0) <= now_ts]
+    for key in expired:
+        _paper2_auto_bans.pop(key, None)
+
+
+def _paper2_ban_pair(symbol: str, side: str, reason: str, now_ts: float | None = None):
+    now_ts = time.time() if now_ts is None else now_ts
+    key = _paper2_pair_key(symbol, side)
+    until = now_ts + PAPER2_OPTIMIZER["ban_minutes"] * 60
+    current = _paper2_auto_bans.get(key)
+    if current and current.get("until", 0) >= until - 1:
+        return
+    _paper2_auto_bans[key] = {"until": until, "reason": reason}
+    print(f"[PAPER2][BAN] {key} for {PAPER2_OPTIMIZER['ban_minutes']}m: {reason}")
+
+
+def _paper2_recent_pair_trades(account: PaperAccount, symbol: str, side: str) -> list:
+    canonical = _canonical(symbol).upper()
+    pair = side.upper()
+    trades = [
+        t for t in reversed(account.trade_history)
+        if _canonical(t.symbol).upper() == canonical and t.side.upper() == pair
+    ]
+    return trades[:PAPER2_OPTIMIZER["recent_trades"]]
+
+
+def _paper2_pair_stats(account: PaperAccount, symbol: str, side: str) -> dict:
+    trades = _paper2_recent_pair_trades(account, symbol, side)
+    pnl = sum(float(t.pnl or 0.0) for t in trades)
+    wins = sum(1 for t in trades if (t.pnl or 0) > 0)
+    losses = sum(1 for t in trades if (t.pnl or 0) < 0)
+    stops = sum(1 for t in trades if (t.reason or "").startswith("stop-against"))
+    stop_streak = 0
+    for t in trades:
+        if (t.reason or "").startswith("stop-against"):
+            stop_streak += 1
+        else:
+            break
+    total = len(trades)
     return {
+        "total": total,
+        "pnl": pnl,
+        "wins": wins,
+        "losses": losses,
+        "winrate": wins / total * 100 if total else 0.0,
+        "stops": stops,
+        "stop_rate": stops / total * 100 if total else 0.0,
+        "stop_streak": stop_streak,
+    }
+
+
+def _paper2_refresh_auto_bans(account: PaperAccount, now_ts: float | None = None):
+    now_ts = time.time() if now_ts is None else now_ts
+    _paper2_cleanup_bans(now_ts)
+    pairs = {(t.symbol, t.side) for t in account.trade_history}
+    min_trades = PAPER2_OPTIMIZER["min_trades_for_rating"]
+    for symbol, side in pairs:
+        stats = _paper2_pair_stats(account, symbol, side)
+        if stats["stop_streak"] >= PAPER2_OPTIMIZER["ban_stop_streak"]:
+            _paper2_ban_pair(symbol, side, f"{stats['stop_streak']} stop-against in a row", now_ts)
+        elif stats["total"] >= min_trades and stats["stop_rate"] >= PAPER2_OPTIMIZER["ban_stop_rate_pct"]:
+            _paper2_ban_pair(symbol, side, f"stop rate {stats['stop_rate']:.1f}%", now_ts)
+        elif stats["total"] >= min_trades and stats["pnl"] <= PAPER2_OPTIMIZER["ban_loss_pnl"]:
+            _paper2_ban_pair(symbol, side, f"recent pnl {stats['pnl']:.2f}", now_ts)
+
+
+def _paper2_candidate_score(symbol: str, side: str, deviation_abs: float, threshold: float,
+                            spread_pct: float | None, account: PaperAccount) -> tuple[float, dict]:
+    stats = _paper2_pair_stats(account, symbol, side)
+    strength = deviation_abs / threshold if threshold > 0 else 0.0
+    score = strength
+    if stats["total"] >= PAPER2_OPTIMIZER["min_trades_for_rating"]:
+        score += stats["pnl"] * 0.20
+        score += (stats["winrate"] - 50.0) / 20.0
+        score -= stats["stops"] * 0.15
+        score -= stats["stop_streak"] * 0.75
+    if spread_pct is not None:
+        score -= max(0.0, spread_pct - 0.05) * 2.0
+    return score, stats
+
+
+def _paper2_adaptive_margin(base_margin: float, stats: dict, score: float,
+                            equity: float, settings: dict) -> float:
+    max_margin = PAPER2_OPTIMIZER.get("max_margin_usdt", settings.get("max_margin_usdt", MAX_MARGIN_USDT))
+    multiplier = 1.0
+    if stats["total"] >= PAPER2_OPTIMIZER["min_trades_for_rating"]:
+        if stats["pnl"] >= PAPER2_OPTIMIZER["strong_pnl"] and stats["winrate"] >= PAPER2_OPTIMIZER["strong_winrate"]:
+            multiplier = PAPER2_OPTIMIZER["strong_margin_multiplier"]
+        elif stats["pnl"] < 0 or stats["winrate"] < 45:
+            multiplier = PAPER2_OPTIMIZER["weak_margin_multiplier"]
+    if score >= 3.0:
+        multiplier = max(multiplier, 1.25)
+    margin = base_margin * multiplier
+    return max(MIN_MARGIN_USDT, min(margin, max_margin, equity * 0.60))
+
+
+def _paper_cache_payload(account: PaperAccount, enabled: bool, settings: dict, mexc_prices: dict) -> dict:
+    payload = {
         "enabled": enabled,
         "balance": round(account.balance, 2),
         "equity": round(account.equity, 2),
@@ -904,6 +1021,21 @@ def _paper_cache_payload(account: PaperAccount, enabled: bool, settings: dict, m
             for t in reversed(account.trade_history[-100:])
         ],
     }
+    if settings.get("name") == PAPER2_SETTINGS.get("name"):
+        _paper2_cleanup_bans()
+        payload["optimizer"] = {
+            "enabled": PAPER2_OPTIMIZER["enabled"],
+            "auto_bans": [
+                {
+                    "pair": key,
+                    "reason": ban.get("reason", ""),
+                    "minutes_left": round(max(0, ban.get("until", 0) - time.time()) / 60, 1),
+                }
+                for key, ban in sorted(_paper2_auto_bans.items())
+            ],
+            "settings": PAPER2_OPTIMIZER,
+        }
+    return payload
 
 
 def _run_paper_strategy(
@@ -919,6 +1051,7 @@ def _run_paper_strategy(
     label: str,
     stop_against_pct: float | None = None,
     allowed_coins: list[str] | None = None,
+    optimizer: bool = False,
 ):
     now_ts = time.time()
 
@@ -972,10 +1105,14 @@ def _run_paper_strategy(
             account.close_position(coin, m, f"stale {age:.0f}s", exit_binance_price=b)
             closed_this_cycle.add(coin)
 
+    if optimizer:
+        _paper2_refresh_auto_bans(account, now_ts)
+
     max_trades = _settings.get("max_trades_per_day", 100)
     target_leverage = settings.get("leverage", _settings.get("target_leverage", 50))
     strategy_coins = sorted(coins, key=lambda c: _strategy_coin_sort_key(c, mexc_prices, binance_prices))
     allowed = _trading_coins if allowed_coins is None else allowed_coins
+    candidates = []
     for coin in strategy_coins:
         if len(account.open_positions) >= MAX_OPEN_POSITIONS:
             break
@@ -994,6 +1131,12 @@ def _run_paper_strategy(
         deviation = (b - m) / m
         if abs(deviation) < threshold:
             continue
+        side_label = "LONG" if deviation >= threshold else "SHORT"
+
+        if optimizer:
+            ban = _paper2_auto_bans.get(_paper2_pair_key(coin, side_label))
+            if ban and ban.get("until", 0) > now_ts:
+                continue
 
         last_sig = last_signal_time.get(coin, 0)
         if now_ts - last_sig < SIGNAL_COOLDOWN:
@@ -1012,25 +1155,74 @@ def _run_paper_strategy(
         if daily_state["count"] >= max_trades:
             print(f"[{label}] SKIP {coin}: daily trade limit {max_trades} reached")
             continue
-        if not _can_open_trade(trade_times):
-            continue
 
         sym = f"{coin}_USDT"
         max_lev = get_max_leverage(sym)
         leverage = min(target_leverage, max_lev) if target_leverage and target_leverage > 0 else min(50, max_lev)
         leverage = max(1, leverage)
-        margin = _calc_dynamic_margin(account.equity, coin, abs(deviation), threshold, spread_pct, _settings)
+        base_margin = _calc_dynamic_margin(account.equity, coin, abs(deviation), threshold, spread_pct, _settings)
+        score = 0.0
+        stats = {}
+        margin = base_margin
+        if optimizer:
+            score, stats = _paper2_candidate_score(coin, side_label, abs(deviation), threshold, spread_pct, account)
+            margin = _paper2_adaptive_margin(base_margin, stats, score, account.equity, _settings)
+        candidates.append({
+            "coin": coin,
+            "m": m,
+            "b": b,
+            "deviation": deviation,
+            "threshold": threshold,
+            "spread_pct": spread_pct,
+            "leverage": leverage,
+            "margin": margin,
+            "side": side_label,
+            "score": score,
+            "stats": stats,
+        })
+
+    if optimizer:
+        candidates.sort(key=lambda c: (c["score"], abs(c["deviation"]) / c["threshold"], -c["spread_pct"] if c["spread_pct"] is not None else 0), reverse=True)
+
+    for item in candidates:
+        if len(account.open_positions) >= MAX_OPEN_POSITIONS:
+            break
+        if daily_state["count"] >= max_trades:
+            break
+        if not _can_open_trade(trade_times):
+            continue
+        coin = item["coin"]
+        if coin in account.open_positions:
+            continue
+        open_margin = min(item["margin"], account.available_margin)
+        if open_margin < MIN_MARGIN_USDT:
+            continue
         opened = False
-        if deviation >= threshold:
-            opened = account.open_long(coin, m, leverage=leverage, entry_binance_price=b, margin=margin)
-            side_label = "LONG"
+        if item["side"] == "LONG":
+            opened = account.open_long(
+                coin,
+                item["m"],
+                leverage=item["leverage"],
+                entry_binance_price=item["b"],
+                margin=open_margin,
+            )
         else:
-            opened = account.open_short(coin, m, leverage=leverage, entry_binance_price=b, margin=margin)
-            side_label = "SHORT"
+            opened = account.open_short(
+                coin,
+                item["m"],
+                leverage=item["leverage"],
+                entry_binance_price=item["b"],
+                margin=open_margin,
+            )
         if opened:
             last_signal_time[coin] = now_ts
             daily_state["count"] += 1
-            print(f"[{label}] ENTER {side_label} {coin} | dev={deviation*100:+.4f}% | threshold={threshold*100:.3f}% | margin=${margin:.2f} | MEXC={m} | fee=0")
+            score_txt = f" | score={item['score']:.2f}" if optimizer else ""
+            print(
+                f"[{label}] ENTER {item['side']} {coin} | dev={item['deviation']*100:+.4f}% "
+                f"| threshold={item['threshold']*100:.3f}% | margin=${open_margin:.2f}{score_txt} "
+                f"| MEXC={item['m']} | fee=0"
+            )
 
 
 def paper_run_trading(mexc_prices, binance_prices, coins):
@@ -1046,6 +1238,7 @@ def paper_run_trading(mexc_prices, binance_prices, coins):
         last_signal_time=_paper_last_signal_time,
         daily_state=state,
         label="PAPER",
+        stop_against_pct=PAPER2_SETTINGS["stop_against_pct"],
     )
     _paper_daily_trades = state["count"]
     _paper_daily_trades_date = state["date"]
@@ -1066,6 +1259,7 @@ def paper2_run_trading(mexc_prices, binance_prices, coins):
         label="PAPER2",
         stop_against_pct=PAPER2_SETTINGS["stop_against_pct"],
         allowed_coins=_paper2_trading_coins,
+        optimizer=PAPER2_OPTIMIZER["enabled"],
     )
     _paper2_daily_trades = state["count"]
     _paper2_daily_trades_date = state["date"]
@@ -1584,6 +1778,7 @@ async def paper2_stop():
 async def paper2_reset():
     global _paper2_account, _paper2_enabled
     _paper2_enabled = False
+    _paper2_auto_bans.clear()
     for path in (PAPER2_DATA_FILE, PAPER2_DATA_FILE.with_suffix(".csv")):
         if path.exists():
             path.unlink()

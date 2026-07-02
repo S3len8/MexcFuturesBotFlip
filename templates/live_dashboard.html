@@ -712,7 +712,7 @@ td.open-status.closed { background: rgba(156,163,175,0.15); color: #9CA3AF; }
   <div class="stat-card">
     <div class="stat-card-label">Stop</div>
     <div class="stat-card-value" id="p2StopValue">0.1%</div>
-    <div class="stat-card-sub">against position</div>
+    <div class="stat-card-sub" id="p2OptimizerSub">optimizer: 0 bans</div>
   </div>
 </div>
 
@@ -1336,6 +1336,9 @@ fetchData = async function() {
     document.getElementById('p2WinrateSub').textContent = 'W ' + (paper2.wins || 0) + ' / L ' + (paper2.losses || 0);
     document.getElementById('p2TotalTrades').textContent = paper2.total_trades || 0;
     document.getElementById('p2StopValue').textContent = ((paper2.settings && paper2.settings.stop_against_pct) || 0.1) + '%';
+    const p2Bans = (paper2.optimizer && paper2.optimizer.auto_bans) || [];
+    const p2OptimizerSub = document.getElementById('p2OptimizerSub');
+    if (p2OptimizerSub) p2OptimizerSub.textContent = 'optimizer: ' + p2Bans.length + ' bans';
     const paper2PnL = (paper2.equity || 0) - (paper2.initial_balance || 20);
     const paper2PnLEl = document.getElementById('paper2PnL');
     paper2PnLEl.textContent = (paper2PnL >= 0 ? '+' : '') + '$' + (Math.abs(paper2PnL) < 0.01 ? Number(paper2PnL).toFixed(4) : fmt(paper2PnL, 2));
