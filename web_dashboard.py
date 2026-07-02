@@ -39,6 +39,7 @@ MAX_OPEN_POSITIONS = 2
 TRADING_COINS_FILE = Path(__file__).parent / "trading_coins.json"
 SETTINGS_FILE = Path(__file__).parent / "settings.json"
 PAPER2_TRADING_COINS_FILE = Path(__file__).parent / "paper2_trading_coins.json"
+PAPER3_TRADING_COINS_FILE = Path(__file__).parent / "paper3_trading_coins.json"
 
 
 def _load_json(path: Path, default):
@@ -78,6 +79,17 @@ def save_paper2_trading_coins(coins: list[str]):
     _save_json(PAPER2_TRADING_COINS_FILE, [c.upper() for c in coins])
 
 
+def load_paper3_trading_coins() -> list[str]:
+    data = _load_json(PAPER3_TRADING_COINS_FILE, [])
+    if isinstance(data, list):
+        return [c.upper() for c in data]
+    return []
+
+
+def save_paper3_trading_coins(coins: list[str]):
+    _save_json(PAPER3_TRADING_COINS_FILE, [c.upper() for c in coins])
+
+
 DEFAULT_SETTINGS = {
     "margin_fraction": 0.50,
     "target_leverage": 50,
@@ -105,10 +117,12 @@ def save_settings(s: dict):
 
 _trading_coins = load_trading_coins()
 _paper2_trading_coins = load_paper2_trading_coins()
+_paper3_trading_coins = load_paper3_trading_coins()
 _settings = load_settings()
 
 PAPER_SETTINGS_FILE = Path(__file__).parent / "paper_settings.json"
 PAPER2_DATA_FILE = Path(__file__).parent / "paper2_trades.json"
+PAPER3_DATA_FILE = Path(__file__).parent / "paper3_trades.json"
 DEFAULT_PAPER_SETTINGS = {
     "margin_per_trade": 5.0,
     "leverage": 50,
@@ -134,6 +148,26 @@ PAPER2_OPTIMIZER = {
     "strong_margin_multiplier": 1.5,
     "weak_margin_multiplier": 0.5,
     "max_margin_usdt": 18.0,
+}
+PAPER3_SETTINGS = {
+    **DEFAULT_PAPER_SETTINGS,
+    "name": "paper3_x2_test",
+    "stop_against_pct": 0.12,
+}
+PAPER3_EXPERIMENT = {
+    "enabled": True,
+    "stop_cooldown_sec": 300,
+    "min_signal_strength": 1.2,
+    "tao_short_only": True,
+    "margin_multipliers": {
+        "ADA": 1.5,
+        "GRAM": 0.5,
+        "SOL": 0.5,
+        "TAO": 0.5,
+    },
+    "max_margin_usdt": 18.0,
+    "ada_trailing_start_pct": 0.15,
+    "ada_trailing_giveback_pct": 0.05,
 }
 
 
@@ -274,21 +308,34 @@ _paper2_account = PaperAccount(
     db_save_func="save_paper2_trade",
     db_extra={"stop_against_pct": PAPER2_SETTINGS["stop_against_pct"]},
 )
+_paper3_account = PaperAccount(
+    data_file=str(PAPER3_DATA_FILE),
+    persist_db=True,
+    db_save_func="save_paper3_trade",
+    db_extra={"stop_against_pct": PAPER3_SETTINGS["stop_against_pct"]},
+)
 _paper_enabled = False
 _paper2_enabled = False
+_paper3_enabled = False
 
 MAX_TRADES_PER_SECOND = 5
 _real_trade_times: deque = deque(maxlen=MAX_TRADES_PER_SECOND)
 _paper_trade_times: deque = deque(maxlen=MAX_TRADES_PER_SECOND)
 _paper2_trade_times: deque = deque(maxlen=MAX_TRADES_PER_SECOND)
+_paper3_trade_times: deque = deque(maxlen=MAX_TRADES_PER_SECOND)
 _last_signal_time: dict[str, float] = {}
 _paper_last_signal_time: dict[str, float] = {}
 _paper2_last_signal_time: dict[str, float] = {}
+_paper3_last_signal_time: dict[str, float] = {}
 _paper2_auto_bans: dict[str, dict] = {}
+_paper3_stop_cooldowns: dict[str, dict] = {}
+_paper3_trailing_peaks: dict[str, float] = {}
 _paper_daily_trades = 0
 _paper_daily_trades_date = datetime.now(timezone.utc).date()
 _paper2_daily_trades = 0
 _paper2_daily_trades_date = datetime.now(timezone.utc).date()
+_paper3_daily_trades = 0
+_paper3_daily_trades_date = datetime.now(timezone.utc).date()
 _fee_kill_triggered = False
 _fee_kill_reason = ""
 _session_order_count = 0
@@ -964,6 +1011,48 @@ def _paper2_adaptive_margin(base_margin: float, stats: dict, score: float,
     return max(MIN_MARGIN_USDT, min(margin, max_margin, equity * 0.60))
 
 
+def _paper3_pair_key(symbol: str, side: str) -> str:
+    return f"{_canonical(symbol).upper()}:{side.upper()}"
+
+
+def _paper3_cleanup_cooldowns(now_ts: float | None = None):
+    now_ts = time.time() if now_ts is None else now_ts
+    expired = [key for key, item in _paper3_stop_cooldowns.items() if item.get("until", 0) <= now_ts]
+    for key in expired:
+        _paper3_stop_cooldowns.pop(key, None)
+
+
+def _paper3_set_stop_cooldown(symbol: str, side: str, now_ts: float | None = None):
+    now_ts = time.time() if now_ts is None else now_ts
+    key = _paper3_pair_key(symbol, side)
+    until = now_ts + PAPER3_EXPERIMENT["stop_cooldown_sec"]
+    _paper3_stop_cooldowns[key] = {"until": until, "reason": "recent stop-against"}
+    print(f"[PAPER3][COOLDOWN] {key} for {PAPER3_EXPERIMENT['stop_cooldown_sec']}s after stop")
+
+
+def _paper3_margin(base_margin: float, symbol: str, equity: float) -> float:
+    canonical = _canonical(symbol).upper()
+    multiplier = PAPER3_EXPERIMENT["margin_multipliers"].get(canonical, 1.0)
+    max_margin = PAPER3_EXPERIMENT["max_margin_usdt"]
+    return max(MIN_MARGIN_USDT, min(base_margin * multiplier, max_margin, equity * 0.60))
+
+
+def _paper3_cache_payload() -> dict:
+    _paper3_cleanup_cooldowns()
+    return {
+        "enabled": PAPER3_EXPERIMENT["enabled"],
+        "stop_cooldowns": [
+            {
+                "pair": key,
+                "reason": item.get("reason", ""),
+                "minutes_left": round(max(0, item.get("until", 0) - time.time()) / 60, 1),
+            }
+            for key, item in sorted(_paper3_stop_cooldowns.items())
+        ],
+        "settings": PAPER3_EXPERIMENT,
+    }
+
+
 def _paper_cache_payload(account: PaperAccount, enabled: bool, settings: dict, mexc_prices: dict) -> dict:
     payload = {
         "enabled": enabled,
@@ -1035,6 +1124,8 @@ def _paper_cache_payload(account: PaperAccount, enabled: bool, settings: dict, m
             ],
             "settings": PAPER2_OPTIMIZER,
         }
+    if settings.get("name") == PAPER3_SETTINGS.get("name"):
+        payload["experiment"] = _paper3_cache_payload()
     return payload
 
 
@@ -1052,6 +1143,9 @@ def _run_paper_strategy(
     stop_against_pct: float | None = None,
     allowed_coins: list[str] | None = None,
     optimizer: bool = False,
+    paper3_experiment: dict | None = None,
+    stop_cooldowns: dict[str, dict] | None = None,
+    trailing_peaks: dict[str, float] | None = None,
 ):
     now_ts = time.time()
 
@@ -1062,6 +1156,8 @@ def _run_paper_strategy(
 
     account.update_prices(mexc_prices)
     closed_this_cycle = set()
+    if paper3_experiment:
+        _paper3_cleanup_cooldowns(now_ts)
 
     for coin in list(account.open_positions.keys()):
         b = binance_prices.get(f"{_canonical(coin)}USDT")
@@ -1075,18 +1171,41 @@ def _run_paper_strategy(
         change_pct = _paper_position_change_pct(pos, m)
         if stop_against_pct is not None and change_pct <= -abs(stop_against_pct):
             stop_price = _paper_stop_against_price(pos, stop_against_pct)
+            side = pos.side
             account.close_position(
                 coin,
                 stop_price,
                 f"stop-against -{abs(stop_against_pct):.4f}% observed {change_pct:.4f}%",
                 exit_binance_price=b,
             )
+            if paper3_experiment:
+                _paper3_set_stop_cooldown(coin, side, now_ts)
+                if trailing_peaks is not None:
+                    trailing_peaks.pop(coin, None)
             closed_this_cycle.add(coin)
             continue
+        if paper3_experiment and _canonical(coin).upper() == "ADA" and trailing_peaks is not None:
+            start = paper3_experiment["ada_trailing_start_pct"]
+            giveback = paper3_experiment["ada_trailing_giveback_pct"]
+            peak = max(trailing_peaks.get(coin, change_pct), change_pct)
+            if peak >= start:
+                trailing_peaks[coin] = peak
+                if change_pct <= peak - giveback:
+                    account.close_position(
+                        coin,
+                        m,
+                        f"ada-trailing peak {peak:.4f}% now {change_pct:.4f}%",
+                        exit_binance_price=b,
+                    )
+                    trailing_peaks.pop(coin, None)
+                    closed_this_cycle.add(coin)
+                    continue
         dev = abs((b - m) / m) if b else None
         if dev is not None and dev < CLOSE_THRESHOLD:
             print(f"[{label}] CLOSE {coin} - convergence | dev={dev*100:.4f}%")
             account.close_position(coin, m, "convergence", exit_binance_price=b)
+            if paper3_experiment and trailing_peaks is not None:
+                trailing_peaks.pop(coin, None)
             closed_this_cycle.add(coin)
             continue
 
@@ -1094,15 +1213,21 @@ def _run_paper_strategy(
         take_profit_pct = settings.get("take_profit_pct", 5.0)
         if change_pct <= stop_loss_pct:
             account.close_position(coin, m, f"stop-loss {change_pct:.1f}%", exit_binance_price=b)
+            if paper3_experiment and trailing_peaks is not None:
+                trailing_peaks.pop(coin, None)
             closed_this_cycle.add(coin)
             continue
         elif change_pct >= take_profit_pct:
             account.close_position(coin, m, f"take-profit {change_pct:.1f}%", exit_binance_price=b)
+            if paper3_experiment and trailing_peaks is not None:
+                trailing_peaks.pop(coin, None)
             closed_this_cycle.add(coin)
             continue
         stale_timeout = _coin_stale_timeout(coin, settings)
         if stale_timeout and age >= stale_timeout:
             account.close_position(coin, m, f"stale {age:.0f}s", exit_binance_price=b)
+            if paper3_experiment and trailing_peaks is not None:
+                trailing_peaks.pop(coin, None)
             closed_this_cycle.add(coin)
 
     if optimizer:
@@ -1132,6 +1257,16 @@ def _run_paper_strategy(
         if abs(deviation) < threshold:
             continue
         side_label = "LONG" if deviation >= threshold else "SHORT"
+        signal_strength = abs(deviation) / threshold if threshold else 0.0
+
+        if paper3_experiment:
+            if signal_strength < paper3_experiment["min_signal_strength"]:
+                continue
+            if paper3_experiment["tao_short_only"] and _canonical(coin).upper() == "TAO" and side_label != "SHORT":
+                continue
+            cooldown = (stop_cooldowns or {}).get(_paper3_pair_key(coin, side_label))
+            if cooldown and cooldown.get("until", 0) > now_ts:
+                continue
 
         if optimizer:
             ban = _paper2_auto_bans.get(_paper2_pair_key(coin, side_label))
@@ -1167,6 +1302,9 @@ def _run_paper_strategy(
         if optimizer:
             score, stats = _paper2_candidate_score(coin, side_label, abs(deviation), threshold, spread_pct, account)
             margin = _paper2_adaptive_margin(base_margin, stats, score, account.equity, _settings)
+        if paper3_experiment:
+            score = signal_strength
+            margin = _paper3_margin(base_margin, coin, account.equity)
         candidates.append({
             "coin": coin,
             "m": m,
@@ -1179,10 +1317,11 @@ def _run_paper_strategy(
             "side": side_label,
             "score": score,
             "stats": stats,
+            "signal_strength": signal_strength,
         })
 
-    if optimizer:
-        candidates.sort(key=lambda c: (c["score"], abs(c["deviation"]) / c["threshold"], -c["spread_pct"] if c["spread_pct"] is not None else 0), reverse=True)
+    if optimizer or paper3_experiment:
+        candidates.sort(key=lambda c: (c["score"], c["signal_strength"], -c["spread_pct"] if c["spread_pct"] is not None else 0), reverse=True)
 
     for item in candidates:
         if len(account.open_positions) >= MAX_OPEN_POSITIONS:
@@ -1263,6 +1402,29 @@ def paper2_run_trading(mexc_prices, binance_prices, coins):
     )
     _paper2_daily_trades = state["count"]
     _paper2_daily_trades_date = state["date"]
+
+
+def paper3_run_trading(mexc_prices, binance_prices, coins):
+    global _paper3_daily_trades, _paper3_daily_trades_date
+    state = {"count": _paper3_daily_trades, "date": _paper3_daily_trades_date}
+    _run_paper_strategy(
+        _paper3_account,
+        mexc_prices,
+        binance_prices,
+        coins,
+        settings=PAPER3_SETTINGS,
+        trade_times=_paper3_trade_times,
+        last_signal_time=_paper3_last_signal_time,
+        daily_state=state,
+        label="PAPER3",
+        stop_against_pct=PAPER3_SETTINGS["stop_against_pct"],
+        allowed_coins=_paper3_trading_coins,
+        paper3_experiment=PAPER3_EXPERIMENT,
+        stop_cooldowns=_paper3_stop_cooldowns,
+        trailing_peaks=_paper3_trailing_peaks,
+    )
+    _paper3_daily_trades = state["count"]
+    _paper3_daily_trades_date = state["date"]
 
 
 def update_cache():
@@ -1450,6 +1612,8 @@ def update_cache():
                 paper_run_trading(mexc_prices, binance_prices, coins)
             if _paper2_enabled:
                 paper2_run_trading(mexc_prices, binance_prices, coins)
+            if _paper3_enabled:
+                paper3_run_trading(mexc_prices, binance_prices, coins)
 
             # ── publish cache ────────────────────────────────────────────
             _cache = {
@@ -1465,6 +1629,7 @@ def update_cache():
                 "mexc_prices": mexc_prices,
                 "trading_coins": _trading_coins,
                 "paper2_trading_coins": _paper2_trading_coins,
+                "paper3_trading_coins": _paper3_trading_coins,
                 "daily_trades": _daily_trades,
                 "session_orders": _session_order_count,
                 "orders_last_hour": _active_hourly_order_count(),
@@ -1473,6 +1638,7 @@ def update_cache():
                 "updated_at": datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
                 "paper": _paper_cache_payload(_paper_account, _paper_enabled, _paper_settings, mexc_prices),
                 "paper2": _paper_cache_payload(_paper2_account, _paper2_enabled, PAPER2_SETTINGS, mexc_prices),
+                "paper3": _paper_cache_payload(_paper3_account, _paper3_enabled, PAPER3_SETTINGS, mexc_prices),
             }
 
             elapsed = time.time() - t0
@@ -1494,8 +1660,11 @@ def shutdown_cleanup():
         _close_all_paper_positions(_paper_account, "app shutdown", "PAPER")
     if _paper2_account.open_positions:
         _close_all_paper_positions(_paper2_account, "app shutdown", "PAPER2")
+    if _paper3_account.open_positions:
+        _close_all_paper_positions(_paper3_account, "app shutdown", "PAPER3")
     _paper_account.save()
     _paper2_account.save()
+    _paper3_account.save()
     print("[DASHBOARD] Paper позиції закрито при вимкненні")
 
 
@@ -1689,6 +1858,22 @@ async def api_set_paper2_trading_coins(req: Request):
     return JSONResponse({"success": True, "coins": _paper2_trading_coins})
 
 
+@app.get("/api/paper3/trading_coins")
+async def api_get_paper3_trading_coins():
+    return JSONResponse({"coins": _paper3_trading_coins})
+
+
+@app.post("/api/paper3/trading_coins")
+async def api_set_paper3_trading_coins(req: Request):
+    global _paper3_trading_coins
+    body = await req.json()
+    coins = [c.upper().strip() for c in body.get("coins", []) if c.strip()]
+    _paper3_trading_coins = coins
+    save_paper3_trading_coins(coins)
+    print(f"[PAPER3] Trading coins updated: {len(coins)}")
+    return JSONResponse({"success": True, "coins": _paper3_trading_coins})
+
+
 @app.get("/api/settings")
 async def api_get_settings():
     return JSONResponse(_settings)
@@ -1793,6 +1978,43 @@ async def paper2_reset():
     return JSONResponse({"success": True, "message": "Paper2 account reset"})
 
 
+@app.post("/api/paper3/start")
+async def paper3_start():
+    global _paper3_enabled
+    _paper3_enabled = True
+    print("[PAPER3] Paper3 x2 experiment started")
+    return JSONResponse({"success": True, "message": "Paper3 bot started"})
+
+
+@app.post("/api/paper3/stop")
+async def paper3_stop():
+    global _paper3_enabled
+    _paper3_enabled = False
+    _close_all_paper_positions(_paper3_account, "bot stopped", "PAPER3")
+    print("[PAPER3] Paper3 bot stopped")
+    return JSONResponse({"success": True, "message": "Paper3 bot stopped"})
+
+
+@app.post("/api/paper3/reset")
+async def paper3_reset():
+    global _paper3_account, _paper3_enabled
+    _paper3_enabled = False
+    _paper3_stop_cooldowns.clear()
+    _paper3_trailing_peaks.clear()
+    for path in (PAPER3_DATA_FILE, PAPER3_DATA_FILE.with_suffix(".csv")):
+        if path.exists():
+            path.unlink()
+    _paper3_account = PaperAccount(
+        data_file=str(PAPER3_DATA_FILE),
+        persist_db=True,
+        db_save_func="save_paper3_trade",
+        db_extra={"stop_against_pct": PAPER3_SETTINGS["stop_against_pct"]},
+    )
+    _cache["paper3"] = _paper_cache_payload(_paper3_account, False, PAPER3_SETTINGS, {})
+    print("[PAPER3] Paper3 account reset")
+    return JSONResponse({"success": True, "message": "Paper3 account reset"})
+
+
 def _paper_trades_csv_response(account: PaperAccount, filename: str):
     import csv, io
     output = io.StringIO()
@@ -1833,9 +2055,20 @@ async def paper2_trades_csv():
     return _paper_trades_csv_response(_paper2_account, "paper2_trades.csv")
 
 
+@app.get("/api/paper3/trades/csv")
+async def paper3_trades_csv():
+    return _paper_trades_csv_response(_paper3_account, "paper3_trades.csv")
+
+
 @app.get("/api/paper2/history")
 async def api_paper2_history(limit: int = 500):
     trades = db.get_paper2_trade_history(limit=min(limit, 5000))
+    return JSONResponse({"trades": trades})
+
+
+@app.get("/api/paper3/history")
+async def api_paper3_history(limit: int = 500):
+    trades = db.get_paper3_trade_history(limit=min(limit, 5000))
     return JSONResponse({"trades": trades})
 
 

@@ -122,6 +122,7 @@ def init_db():
         except Exception:
             pass
     _ensure_paper2_table(cur)
+    _ensure_paper3_table(cur)
     cur.close()
     global _conn
     _conn = conn
@@ -171,6 +172,53 @@ def _ensure_paper2_table(cur):
     for col, ddl in paper2_columns.items():
         try:
             cur.execute(f"ALTER TABLE paper2_trades ADD COLUMN IF NOT EXISTS {col} {ddl}")
+        except Exception:
+            pass
+
+
+def _ensure_paper3_table(cur):
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS paper3_trades (
+            id SERIAL PRIMARY KEY,
+            symbol VARCHAR(20) NOT NULL,
+            side VARCHAR(10) NOT NULL,
+            entry_price DOUBLE PRECISION,
+            exit_price DOUBLE PRECISION,
+            entry_binance_price DOUBLE PRECISION DEFAULT NULL,
+            exit_binance_price DOUBLE PRECISION DEFAULT NULL,
+            entry_deviation_pct DOUBLE PRECISION DEFAULT NULL,
+            exit_deviation_pct DOUBLE PRECISION DEFAULT NULL,
+            volume DOUBLE PRECISION,
+            margin DOUBLE PRECISION,
+            leverage INTEGER,
+            pnl DOUBLE PRECISION,
+            pnl_percent DOUBLE PRECISION,
+            reason VARCHAR(120),
+            hold_seconds DOUBLE PRECISION,
+            stop_against_pct DOUBLE PRECISION DEFAULT 0.12,
+            entry_fee DOUBLE PRECISION DEFAULT 0,
+            exit_fee DOUBLE PRECISION DEFAULT 0,
+            total_fee DOUBLE PRECISION DEFAULT 0,
+            opened_at TIMESTAMP,
+            closed_at TIMESTAMP DEFAULT NOW()
+        )
+    """)
+    paper3_columns = {
+        "entry_binance_price": "DOUBLE PRECISION DEFAULT NULL",
+        "exit_binance_price": "DOUBLE PRECISION DEFAULT NULL",
+        "entry_deviation_pct": "DOUBLE PRECISION DEFAULT NULL",
+        "exit_deviation_pct": "DOUBLE PRECISION DEFAULT NULL",
+        "margin": "DOUBLE PRECISION",
+        "leverage": "INTEGER",
+        "hold_seconds": "DOUBLE PRECISION",
+        "stop_against_pct": "DOUBLE PRECISION DEFAULT 0.12",
+        "entry_fee": "DOUBLE PRECISION DEFAULT 0",
+        "exit_fee": "DOUBLE PRECISION DEFAULT 0",
+        "total_fee": "DOUBLE PRECISION DEFAULT 0",
+    }
+    for col, ddl in paper3_columns.items():
+        try:
+            cur.execute(f"ALTER TABLE paper3_trades ADD COLUMN IF NOT EXISTS {col} {ddl}")
         except Exception:
             pass
 
@@ -247,7 +295,7 @@ def _save_paper_trade_to_table(table: str, symbol: str, side: str, entry_price: 
                                entry_binance_price: float = None, exit_binance_price: float = None,
                                entry_fee: float = 0.0, exit_fee: float = 0.0,
                                stop_against_pct: float = None):
-    if table not in {"paper_trades", "paper2_trades"}:
+    if table not in {"paper_trades", "paper2_trades", "paper3_trades"}:
         raise ValueError(f"Unsupported paper trade table: {table}")
     try:
         entry_deviation_pct = None
@@ -260,9 +308,9 @@ def _save_paper_trade_to_table(table: str, symbol: str, side: str, entry_price: 
         hold_seconds = (closed_at - opened_at) if opened_at and closed_at else None
         conn = _get_conn()
         cur = conn.cursor()
-        if table == "paper2_trades":
+        if table in {"paper2_trades", "paper3_trades"}:
             cur.execute("""
-                INSERT INTO paper2_trades
+                INSERT INTO """ + table + """
                     (symbol, side, entry_price, exit_price, entry_binance_price, exit_binance_price,
                      entry_deviation_pct, exit_deviation_pct, volume, margin, leverage,
                      pnl, pnl_percent, reason, hold_seconds, stop_against_pct,
@@ -322,6 +370,20 @@ def save_paper2_trade(symbol: str, side: str, entry_price: float, exit_price: fl
     )
 
 
+def save_paper3_trade(symbol: str, side: str, entry_price: float, exit_price: float,
+                      volume: float, margin: float, leverage: int,
+                      pnl: float, pnl_percent: float, reason: str,
+                      opened_at: float, closed_at: float,
+                      entry_binance_price: float = None, exit_binance_price: float = None,
+                      entry_fee: float = 0.0, exit_fee: float = 0.0,
+                      stop_against_pct: float = 0.12):
+    _save_paper_trade_to_table(
+        "paper3_trades", symbol, side, entry_price, exit_price, volume, margin, leverage,
+        pnl, pnl_percent, reason, opened_at, closed_at, entry_binance_price, exit_binance_price,
+        entry_fee, exit_fee, stop_against_pct,
+    )
+
+
 def get_paper_trade_history(limit: int = 100) -> list[dict]:
     return _get_paper_trade_history_from_table("paper_trades", limit)
 
@@ -330,13 +392,17 @@ def get_paper2_trade_history(limit: int = 100) -> list[dict]:
     return _get_paper_trade_history_from_table("paper2_trades", limit)
 
 
+def get_paper3_trade_history(limit: int = 100) -> list[dict]:
+    return _get_paper_trade_history_from_table("paper3_trades", limit)
+
+
 def _get_paper_trade_history_from_table(table: str, limit: int = 100) -> list[dict]:
-    if table not in {"paper_trades", "paper2_trades"}:
+    if table not in {"paper_trades", "paper2_trades", "paper3_trades"}:
         raise ValueError(f"Unsupported paper trade table: {table}")
     try:
         conn = _get_conn()
         cur = conn.cursor()
-        stop_col = ", stop_against_pct" if table == "paper2_trades" else ""
+        stop_col = ", stop_against_pct" if table in {"paper2_trades", "paper3_trades"} else ""
         cur.execute(f"""
             SELECT id, symbol, side, entry_price, exit_price,
                    entry_binance_price, exit_binance_price,
@@ -351,7 +417,7 @@ def _get_paper_trade_history_from_table(table: str, limit: int = 100) -> list[di
         cur.close()
         result = []
         for r in rows:
-            offset = 1 if table == "paper2_trades" else 0
+            offset = 1 if table in {"paper2_trades", "paper3_trades"} else 0
             item = {
                 "id": r[0],
                 "symbol": r[1],
@@ -375,7 +441,7 @@ def _get_paper_trade_history_from_table(table: str, limit: int = 100) -> list[di
                 "opened_at": r[19 + offset].strftime("%Y-%m-%d %H:%M:%S") if r[19 + offset] else "",
                 "closed_at": r[20 + offset].strftime("%Y-%m-%d %H:%M:%S") if r[20 + offset] else "",
             }
-            if table == "paper2_trades":
+            if table in {"paper2_trades", "paper3_trades"}:
                 item["stop_against_pct"] = r[16]
             result.append(item)
         return result

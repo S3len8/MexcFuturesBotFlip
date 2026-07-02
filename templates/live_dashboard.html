@@ -455,6 +455,7 @@ td.open-status.closed { background: rgba(156,163,175,0.15); color: #9CA3AF; }
   <button class="tab-btn active" data-tab="real">Real Trading</button>
   <button class="tab-btn" data-tab="paper">Paper Trading</button>
   <button class="tab-btn" data-tab="paper2">Paper2 Bot</button>
+  <button class="tab-btn" data-tab="paper3">Paper3 Bot</button>
   <button class="tab-btn" data-tab="zerofee">0-Fee Coins</button>
 </div>
 
@@ -746,6 +747,98 @@ td.open-status.closed { background: rgba(156,163,175,0.15); color: #9CA3AF; }
 </div>
 
 </div><!-- /tab-paper2 -->
+
+<!-- Paper3 Trading Tab -->
+<div class="tab-content" id="tab-paper3">
+
+<div class="paper-header" style="margin-top:12px">
+  <div class="paper-info">
+    <div class="paper-stat">
+      <div class="paper-stat-value" id="paper3Balance">$20.00</div>
+      <div class="paper-stat-label">Paper3 Balance</div>
+    </div>
+    <div class="paper-stat">
+      <div class="paper-stat-value positive" id="paper3Equity">$20.00</div>
+      <div class="paper-stat-label">Equity</div>
+    </div>
+    <div class="paper-stat">
+      <div class="paper-stat-value" id="paper3Trades">0</div>
+      <div class="paper-stat-label">Trades</div>
+    </div>
+    <div class="paper-stat">
+      <div class="paper-stat-value" id="paper3Winrate">0%</div>
+      <div class="paper-stat-label">Winrate</div>
+    </div>
+    <div class="paper-stat">
+      <div class="paper-stat-value" id="paper3PnL">$0.00</div>
+      <div class="paper-stat-label">PnL, x2 test</div>
+    </div>
+  </div>
+  <div class="paper-actions">
+    <button class="trading-btn" id="paper3TradingBtn">
+      <span id="paper3TradingIcon">▶</span> <span id="paper3TradingLabel">Start Paper3</span>
+    </button>
+    <button class="coins-btn" id="paper3CoinsBtn">
+      <span></span> <span id="paper3CoinsLabel">All</span>
+    </button>
+    <button class="emergency-btn" id="paper3ResetBtn" style="background:#374151;border-color:#6B7280;padding:10px 16px">
+      <span>↻</span> Reset
+    </button>
+    <a href="/api/paper3/trades/csv" download style="background:#1F2937;color:#F3F4F6;border:1px solid #374151;padding:10px 14px;border-radius:6px;font-size:12px;font-weight:600;text-decoration:none;font-family:'Inter',sans-serif;cursor:pointer">CSV</a>
+  </div>
+</div>
+
+<div class="stats-row">
+  <div class="stat-card">
+    <div class="stat-card-label">Open Positions</div>
+    <div class="stat-card-value" id="p3OpenCount">0</div>
+  </div>
+  <div class="stat-card">
+    <div class="stat-card-label">Winrate</div>
+    <div class="stat-card-value" id="p3WinrateStat">0%</div>
+    <div class="stat-card-sub" id="p3WinrateSub">W 0 / L 0</div>
+  </div>
+  <div class="stat-card">
+    <div class="stat-card-label">Total Trades</div>
+    <div class="stat-card-value" id="p3TotalTrades">0</div>
+  </div>
+  <div class="stat-card">
+    <div class="stat-card-label">Experiment</div>
+    <div class="stat-card-value" id="p3StopValue">0.12%</div>
+    <div class="stat-card-sub" id="p3ExperimentSub">cooldowns: 0</div>
+  </div>
+</div>
+
+<div class="section-title">Paper3 positions</div>
+<div class="positions-grid" id="paper3PositionsGrid"></div>
+
+<div class="section-title" style="display:flex;justify-content:space-between;align-items:center">
+  <span>Paper3 trade history</span>
+  <a href="/api/paper3/trades/csv" download style="background:#1F2937;color:#F3F4F6;border:1px solid #374151;padding:6px 14px;border-radius:6px;font-size:12px;font-weight:600;text-decoration:none;font-family:'Inter',sans-serif;cursor:pointer">CSV</a>
+</div>
+<div class="table-wrap">
+  <table>
+    <thead>
+      <tr>
+        <th>Open Time</th>
+        <th>Close Time</th>
+        <th>Symbol</th>
+        <th>Side</th>
+        <th>Entry</th>
+        <th>Exit</th>
+        <th>Margin</th>
+        <th>Delta In</th>
+        <th>Delta Out</th>
+        <th>PnL ($)</th>
+        <th>PnL %</th>
+        <th>Reason</th>
+      </tr>
+    </thead>
+    <tbody id="paper3TradesTable"></tbody>
+  </table>
+</div>
+
+</div><!-- /tab-paper3 -->
 
 
 <!-- Reset Paper Modal -->
@@ -1262,6 +1355,7 @@ fetchData = async function() {
     const d = await r.json();
     const paper = d.paper || {};
     const paper2 = d.paper2 || {};
+    const paper3 = d.paper3 || {};
 
     // Paper button
     const pBtn = document.getElementById('paperTradingBtn');
@@ -1286,6 +1380,9 @@ fetchData = async function() {
     const p2tc = d.paper2_trading_coins;
     const p2CoinsLabel = document.getElementById('paper2CoinsLabel');
     if (p2CoinsLabel) p2CoinsLabel.textContent = p2tc && p2tc.length ? p2tc.length : 'All';
+    const p3tc = d.paper3_trading_coins;
+    const p3CoinsLabel = document.getElementById('paper3CoinsLabel');
+    if (p3CoinsLabel) p3CoinsLabel.textContent = p3tc && p3tc.length ? p3tc.length : 'All';
 
     // Paper account info
     document.getElementById('paperBalance').textContent = '$' + fmt(paper.balance, 2);
@@ -1345,6 +1442,41 @@ fetchData = async function() {
     paper2PnLEl.className = 'paper-stat-value ' + (paper2PnL >= 0 ? 'positive' : 'negative');
     renderPaperPositionsGrid(paper2.positions || [], 'paper2PositionsGrid', 'No active Paper2 positions');
     renderPaperTradeHistory(paper2.trade_history || [], 'paper2TradesTable', 'paper2');
+
+    const p3Btn = document.getElementById('paper3TradingBtn');
+    const p3Icon = document.getElementById('paper3TradingIcon');
+    const p3Label = document.getElementById('paper3TradingLabel');
+    if (p3Btn && paper3.enabled) {
+      p3Btn.classList.add('active');
+      p3Icon.textContent = '⏸';
+      p3Label.textContent = 'Stop Paper3';
+    } else if (p3Btn) {
+      p3Btn.classList.remove('active');
+      p3Icon.textContent = '▶';
+      p3Label.textContent = 'Start Paper3';
+    }
+    const p3Balance = document.getElementById('paper3Balance');
+    if (p3Balance) {
+      p3Balance.textContent = '$' + fmt(paper3.balance, 2);
+      const p3EqEl = document.getElementById('paper3Equity');
+      p3EqEl.textContent = '$' + fmt(paper3.equity, 2);
+      p3EqEl.className = 'paper-stat-value ' + ((paper3.equity || 0) >= (paper3.initial_balance || 20) ? 'positive' : 'negative');
+      document.getElementById('paper3Trades').textContent = paper3.total_trades || 0;
+      document.getElementById('paper3Winrate').textContent = (paper3.winrate || 0) + '%';
+      document.getElementById('p3OpenCount').textContent = (paper3.positions || []).length;
+      document.getElementById('p3WinrateStat').textContent = (paper3.winrate || 0) + '%';
+      document.getElementById('p3WinrateSub').textContent = 'W ' + (paper3.wins || 0) + ' / L ' + (paper3.losses || 0);
+      document.getElementById('p3TotalTrades').textContent = paper3.total_trades || 0;
+      document.getElementById('p3StopValue').textContent = ((paper3.settings && paper3.settings.stop_against_pct) || 0.12) + '%';
+      const p3Cooldowns = (paper3.experiment && paper3.experiment.stop_cooldowns) || [];
+      document.getElementById('p3ExperimentSub').textContent = 'cooldowns: ' + p3Cooldowns.length;
+      const paper3PnL = (paper3.equity || 0) - (paper3.initial_balance || 20);
+      const paper3PnLEl = document.getElementById('paper3PnL');
+      paper3PnLEl.textContent = (paper3PnL >= 0 ? '+' : '') + '$' + (Math.abs(paper3PnL) < 0.01 ? Number(paper3PnL).toFixed(4) : fmt(paper3PnL, 2));
+      paper3PnLEl.className = 'paper-stat-value ' + (paper3PnL >= 0 ? 'positive' : 'negative');
+      renderPaperPositionsGrid(paper3.positions || [], 'paper3PositionsGrid', 'No active Paper3 positions');
+      renderPaperTradeHistory(paper3.trade_history || [], 'paper3TradesTable', 'paper3');
+    }
   } catch (e) { /* silent */ }
 };
 
@@ -1527,6 +1659,28 @@ document.getElementById('paper2ResetBtn').addEventListener('click', async () => 
 
 document.getElementById('paper2CoinsBtn').addEventListener('click', () => {
   openCoinsModal('/api/paper2/trading_coins', 'paper2CoinsLabel');
+});
+
+document.getElementById('paper3TradingBtn').addEventListener('click', async () => {
+  const wasActive = document.getElementById('paper3TradingBtn').classList.contains('active');
+  const endpoint = wasActive ? '/api/paper3/stop' : '/api/paper3/start';
+  try {
+    const r = await fetch(endpoint, { method: 'POST' });
+    const d = await r.json();
+    if (d.success) fetchData();
+  } catch (e) { console.error(e); }
+});
+
+document.getElementById('paper3ResetBtn').addEventListener('click', async () => {
+  try {
+    const r = await fetch('/api/paper3/reset', { method: 'POST' });
+    const d = await r.json();
+    if (d.success) fetchData();
+  } catch (e) { console.error(e); }
+});
+
+document.getElementById('paper3CoinsBtn').addEventListener('click', () => {
+  openCoinsModal('/api/paper3/trading_coins', 'paper3CoinsLabel');
 });
 
 </script>
