@@ -1,11 +1,11 @@
 import json
-import http.client
 import hashlib
 import os
 import time
 from pathlib import Path
 from urllib.parse import urlencode
 
+import httpx
 from dotenv import load_dotenv
 
 load_dotenv(Path(__file__).parent.parent / ".env")
@@ -24,6 +24,7 @@ MEXC_DEMO = os.getenv("MEXC_DEMO", "false").lower() == "true"
 _PUBLIC_HOST = "contract.mexc.com"
 _PRIVATE_HOST = "contract.mexc.com"
 _contract_sizes: dict[str, dict] = {}
+_client = httpx.Client(timeout=10)
 
 _BASE_HEADERS = {
     "accept": "*/*",
@@ -38,10 +39,11 @@ class MexcAuthError(RuntimeError):
 
 
 def _json_response(resp, raw: str):
-    if resp.status == 401:
+    status = getattr(resp, "status_code", getattr(resp, "status", 0))
+    if status == 401:
         raise MexcAuthError("WEB_TOKEN expired or invalid. Update WEB_TOKEN in .env")
-    if resp.status != 200:
-        raise RuntimeError(f"HTTP {resp.status}: {raw[:300]}")
+    if status != 200:
+        raise RuntimeError(f"HTTP {status}: {raw[:300]}")
     return json.loads(raw) if raw else {}
 
 
@@ -56,14 +58,9 @@ def _request(host: str, method: str, path: str, params: dict | None = None,
     if body is not None:
         req_headers["content-length"] = str(len(body.encode()))
 
-    conn = http.client.HTTPSConnection(host, timeout=timeout)
-    try:
-        conn.request(method, f"/api/v1{path}{qs}", body=body, headers=req_headers)
-        resp = conn.getresponse()
-        raw = resp.read().decode()
-        return _json_response(resp, raw)
-    finally:
-        conn.close()
+    url = f"https://{host}/api/v1{path}{qs}"
+    resp = _client.request(method, url, content=body, headers=req_headers, timeout=timeout)
+    return _json_response(resp, resp.text)
 
 
 def _public_get(path: str, params: dict | None = None, timeout: int = 10):
