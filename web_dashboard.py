@@ -149,6 +149,11 @@ PAPER2_OPTIMIZER = {
     "weak_margin_multiplier": 0.5,
     "max_margin_usdt": 18.0,
 }
+REAL_STRATEGY = {
+    "name": "paper2_live",
+    "stop_against_pct": 0.1,
+    "optimizer_enabled": True,
+}
 PAPER3_SETTINGS = {
     **DEFAULT_PAPER_SETTINGS,
     "name": "paper3_x2_test",
@@ -327,6 +332,7 @@ _last_signal_time: dict[str, float] = {}
 _paper_last_signal_time: dict[str, float] = {}
 _paper2_last_signal_time: dict[str, float] = {}
 _paper3_last_signal_time: dict[str, float] = {}
+_real_auto_bans: dict[str, dict] = {}
 _paper2_auto_bans: dict[str, dict] = {}
 _paper3_stop_cooldowns: dict[str, dict] = {}
 _paper3_trailing_peaks: dict[str, float] = {}
@@ -597,6 +603,124 @@ def fetch_mexc_prices(symbols: list[str]) -> dict:
     return result
 
 
+def _real_pair_key(symbol: str, side: str) -> str:
+    return f"{_canonical(symbol).upper()}:{side.upper()}"
+
+
+def _real_cleanup_bans(now_ts: float | None = None):
+    now_ts = time.time() if now_ts is None else now_ts
+    expired = [key for key, ban in _real_auto_bans.items() if ban.get("until", 0) <= now_ts]
+    for key in expired:
+        _real_auto_bans.pop(key, None)
+
+
+def _real_ban_pair(symbol: str, side: str, reason: str, now_ts: float | None = None):
+    now_ts = time.time() if now_ts is None else now_ts
+    key = _real_pair_key(symbol, side)
+    until = now_ts + PAPER2_OPTIMIZER["ban_minutes"] * 60
+    current = _real_auto_bans.get(key)
+    if current and current.get("until", 0) >= until - 1:
+        return
+    _real_auto_bans[key] = {"until": until, "reason": reason}
+    print(f"[LIVE][BAN] {key} for {PAPER2_OPTIMIZER['ban_minutes']}m: {reason}")
+
+
+def _real_recent_pair_trades(symbol: str, side: str) -> list[dict]:
+    canonical = _canonical(symbol).upper()
+    pair = side.upper()
+    trades = db.get_trade_history(limit=500)
+    result = [
+        t for t in trades
+        if _canonical(t.get("symbol", "")).upper() == canonical and str(t.get("side", "")).upper() == pair
+    ]
+    return result[:PAPER2_OPTIMIZER["recent_trades"]]
+
+
+def _real_pair_stats(symbol: str, side: str) -> dict:
+    trades = _real_recent_pair_trades(symbol, side)
+    pnl = sum(float(t.get("pnl") or 0.0) for t in trades)
+    wins = sum(1 for t in trades if (t.get("pnl") or 0) > 0)
+    losses = sum(1 for t in trades if (t.get("pnl") or 0) < 0)
+    stops = sum(1 for t in trades if str(t.get("reason") or "").startswith("stop-against"))
+    stop_streak = 0
+    for t in trades:
+        if str(t.get("reason") or "").startswith("stop-against"):
+            stop_streak += 1
+        else:
+            break
+    total = len(trades)
+    return {
+        "total": total,
+        "pnl": pnl,
+        "wins": wins,
+        "losses": losses,
+        "winrate": wins / total * 100 if total else 0.0,
+        "stops": stops,
+        "stop_rate": stops / total * 100 if total else 0.0,
+        "stop_streak": stop_streak,
+    }
+
+
+def _real_refresh_auto_bans(now_ts: float | None = None):
+    now_ts = time.time() if now_ts is None else now_ts
+    _real_cleanup_bans(now_ts)
+    trades = db.get_trade_history(limit=500)
+    pairs = {(t.get("symbol"), t.get("side")) for t in trades if t.get("symbol") and t.get("side")}
+    min_trades = PAPER2_OPTIMIZER["min_trades_for_rating"]
+    for symbol, side in pairs:
+        stats = _real_pair_stats(symbol, side)
+        if stats["stop_streak"] >= PAPER2_OPTIMIZER["ban_stop_streak"]:
+            _real_ban_pair(symbol, side, f"{stats['stop_streak']} stop-against in a row", now_ts)
+        elif stats["total"] >= min_trades and stats["stop_rate"] >= PAPER2_OPTIMIZER["ban_stop_rate_pct"]:
+            _real_ban_pair(symbol, side, f"stop rate {stats['stop_rate']:.1f}%", now_ts)
+        elif stats["total"] >= min_trades and stats["pnl"] <= PAPER2_OPTIMIZER["ban_loss_pnl"]:
+            _real_ban_pair(symbol, side, f"recent pnl {stats['pnl']:.2f}", now_ts)
+
+
+def _real_candidate_score(symbol: str, side: str, deviation_abs: float, threshold: float,
+                          spread_pct: float | None) -> tuple[float, dict]:
+    stats = _real_pair_stats(symbol, side)
+    strength = deviation_abs / threshold if threshold > 0 else 0.0
+    score = strength
+    if stats["total"] >= PAPER2_OPTIMIZER["min_trades_for_rating"]:
+        score += stats["pnl"] * 0.20
+        score += (stats["winrate"] - 50.0) / 20.0
+        score -= stats["stops"] * 0.15
+        score -= stats["stop_streak"] * 0.75
+    if spread_pct is not None:
+        score -= max(0.0, spread_pct - 0.05) * 2.0
+    return score, stats
+
+
+def _real_adaptive_margin(base_margin: float, stats: dict, score: float,
+                          equity: float, settings: dict) -> float:
+    max_margin = PAPER2_OPTIMIZER.get("max_margin_usdt", settings.get("max_margin_usdt", MAX_MARGIN_USDT))
+    multiplier = 1.0
+    if stats["total"] >= PAPER2_OPTIMIZER["min_trades_for_rating"]:
+        if stats["pnl"] >= PAPER2_OPTIMIZER["strong_pnl"] and stats["winrate"] >= PAPER2_OPTIMIZER["strong_winrate"]:
+            multiplier = PAPER2_OPTIMIZER["strong_margin_multiplier"]
+        elif stats["pnl"] < 0 or stats["winrate"] < 45:
+            multiplier = PAPER2_OPTIMIZER["weak_margin_multiplier"]
+    if score >= 3.0:
+        multiplier = max(multiplier, 1.25)
+    margin = base_margin * multiplier
+    return max(MIN_MARGIN_USDT, min(margin, max_margin, equity * 0.60))
+
+
+def _real_strategy_sort_key(coin: str, mexc: dict, binance: dict) -> tuple[float, float, str]:
+    canonical = _canonical(coin).upper()
+    threshold = ENTRY_THRESHOLDS.get(canonical, DEFAULT_ENTRY_THRESHOLD)
+    m_price = mexc.get(coin)
+    b_price = binance.get(f"{canonical}USDT")
+    if not m_price or not b_price or threshold <= 0:
+        return (0.0, 0.0, coin)
+    deviation = (b_price - m_price) / m_price
+    side = "LONG" if deviation > 0 else "SHORT"
+    spread_pct = _spreads.get(coin, {}).get("spread_pct") if isinstance(_spreads.get(coin), dict) else None
+    score, _ = _real_candidate_score(coin, side, abs(deviation), threshold, spread_pct)
+    return (-score, -abs(deviation) / threshold, coin)
+
+
 def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[str], account: dict):
     global _trade_stats, _position_open_time, _spreads, _daily_trades, _daily_trades_date
     if _fee_kill_triggered:
@@ -615,7 +739,9 @@ def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[str], 
     max_trades = s.get("max_trades_per_day", 100)
 
     missing_prices = 0
-    strategy_coins = sorted(coins, key=lambda c: _strategy_coin_sort_key(c, mexc, binance))
+    if REAL_STRATEGY.get("optimizer_enabled", True):
+        _real_refresh_auto_bans(now_ts)
+    strategy_coins = sorted(coins, key=lambda c: _real_strategy_sort_key(c, mexc, binance))
     for coin in strategy_coins:
         m_price = mexc.get(coin)
         b_price = binance.get(f"{_canonical(coin)}USDT")
@@ -644,7 +770,9 @@ def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[str], 
                     change_pct = (m_price - entry_price) / entry_price * 100
                 else:
                     change_pct = (entry_price - m_price) / entry_price * 100
-                if change_pct <= -5.0:
+                if change_pct <= -abs(REAL_STRATEGY["stop_against_pct"]):
+                    tp_sl_reason = f"stop-against -{abs(REAL_STRATEGY['stop_against_pct']):.4f}% observed {change_pct:.4f}%"
+                elif change_pct <= -5.0:
                     tp_sl_reason = f"stop-loss {change_pct:.1f}%"
                 elif change_pct >= 5.0:
                     tp_sl_reason = f"take-profit {change_pct:.1f}%"
@@ -662,6 +790,10 @@ def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[str], 
             if len(pos_set) >= MAX_OPEN_POSITIONS:
                 continue
             if _trading_coins and coin.upper() not in _trading_coins and _canonical(coin).upper() not in _trading_coins:
+                continue
+            side_label = "LONG" if deviation > 0 else "SHORT"
+            ban = _real_auto_bans.get(_real_pair_key(coin, side_label))
+            if ban and ban.get("until", 0) > now_ts:
                 continue
             # Per-coin cooldown between signals
             last_sig = _last_signal_time.get(coin, 0)
@@ -696,7 +828,9 @@ def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[str], 
             if not _can_open_trade(_real_trade_times):
                 print(f"[TRADE] SKIP {coin}: ліміт {MAX_TRADES_PER_SECOND} угод/сек")
                 continue
-            margin = _calc_dynamic_margin(equity, coin, abs(deviation), threshold, spread_pct, s)
+            base_margin = _calc_dynamic_margin(equity, coin, abs(deviation), threshold, spread_pct, s)
+            score, pair_stats = _real_candidate_score(coin, side_label, abs(deviation), threshold, spread_pct)
+            margin = _real_adaptive_margin(base_margin, pair_stats, score, equity, s)
             max_lev = get_max_leverage(sym)
             if target_leverage and target_leverage > 0:
                 leverage = min(target_leverage, max_lev)
@@ -708,7 +842,7 @@ def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[str], 
             vol = calc_volume(sym, position_value, m_price)
             try:
                 side = 1 if deviation > 0 else 3
-                label = "LONG" if deviation > 0 else "SHORT"
+                label = side_label
                 resp = submit_order(sym, side, vol, m_price, order_type=4, leverage=leverage)
                 if resp.get("success"):
                     pos_set.add(coin)
@@ -723,7 +857,7 @@ def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[str], 
                     }
                     _position_open_time[coin] = time.time()
                     _daily_trades += 1
-                    print(f"[ENTER] {label} {coin} | dev={dev_pct:+.4f}% | MEXC={m_price:.4f} BINANCE={b_price:.4f} "
+                    print(f"[ENTER] {label} {coin} | dev={dev_pct:+.4f}% | score={score:.2f} | MEXC={m_price:.4f} BINANCE={b_price:.4f} "
                           f"| margin=${margin:.2f} lev={leverage}x vol={vol}")
                     if _settings.get("fee_kill_switch", True) and entry_fee > 0:
                         _trigger_fee_kill(f"Non-zero entry fee detected on {coin}: {entry_fee}", close_positions=True)
@@ -1515,6 +1649,14 @@ def update_cache():
                         open_ts = float(p.get("openTime", 0)) / 1000
                         _position_open_time[sym] = open_ts if open_ts > 0 else time.time()
                     ot = _position_open_time.get(sym, 0)
+                    if sym not in _position_entry:
+                        _position_entry[sym] = {
+                            "entry_price": entry,
+                            "entry_binance": binance_prices.get(f"{_canonical(sym)}USDT"),
+                            "opened_at": ot or time.time(),
+                            "side": side,
+                            "entry_fee": 0.0,
+                        }
                     pos_set.add(sym)
                     positions_data.append({
                         "symbol": sym, "side": side, "status": "open",
@@ -1634,6 +1776,17 @@ def update_cache():
                 "session_orders": _session_order_count,
                 "orders_last_hour": _active_hourly_order_count(),
                 "settings": _settings,
+                "real_strategy": {
+                    "settings": REAL_STRATEGY,
+                    "auto_bans": [
+                        {
+                            "pair": key,
+                            "reason": ban.get("reason", ""),
+                            "minutes_left": round(max(0, ban.get("until", 0) - time.time()) / 60, 1),
+                        }
+                        for key, ban in sorted(_real_auto_bans.items())
+                    ],
+                },
                 "fee_kill": {"triggered": _fee_kill_triggered, "reason": _fee_kill_reason},
                 "updated_at": datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
                 "paper": _paper_cache_payload(_paper_account, _paper_enabled, _paper_settings, mexc_prices),
