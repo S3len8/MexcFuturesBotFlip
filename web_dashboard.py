@@ -41,7 +41,13 @@ ORDERBOOK_MIN_FILL_RATIO = 1.05
 ORDERBOOK_PREFLIGHT_MAX_AGE = 10.0
 ORDERBOOK_ENTRY_LEVELS = 2
 REAL_ENTRY_EDGE_BUFFER_PCT = 0.03
+REAL_GRAM_SHORT_EDGE_BUFFER_PCT = 0.06
 REAL_MIN_CONVERGENCE_PNL_PCT = 0.0
+FAST_GUARD_INTERVAL = 0.2
+REAL_FAST_STOP_PCT = 0.07
+REAL_GRAM_FAST_STOP_PCT = 0.06
+REAL_SOFT_STOP_PCT = 0.05
+REAL_GRAM_STALE_SOFT_STOP_PCT = 0.035
 SIGNAL_COOLDOWN = 20
 MAX_OPEN_POSITIONS = 2
 
@@ -169,7 +175,7 @@ PAPER2_OPTIMIZER = {
 }
 REAL_STRATEGY = {
     "name": "paper2_live",
-    "stop_against_pct": 0.1,
+    "stop_against_pct": 0.07,
     "optimizer_enabled": True,
 }
 PAPER3_SETTINGS = {
@@ -336,6 +342,8 @@ _cache = {
     "updated_at": "",
 }
 _updater_thread: threading.Thread | None = None
+_fast_guard_thread: threading.Thread | None = None
+_fast_guard_closing: set[str] = set()
 
 _paper_account = PaperAccount()
 _paper2_account = PaperAccount(
@@ -935,6 +943,19 @@ def _fresh_orderbook_summary(coin: str, max_age: float = ORDERBOOK_PREFLIGHT_MAX
     return ob
 
 
+def _real_executable_change_pct(coin: str, entry_price: float, side: str,
+                                fallback_price: float | None = None) -> tuple[float, float]:
+    ob = _fresh_orderbook_summary(coin, max_age=0.5)
+    executable_exit = fallback_price or 0.0
+    if ob:
+        executable_exit = ob.get("bid", executable_exit) if side == "LONG" else ob.get("ask", executable_exit)
+    if not entry_price or entry_price <= 0 or not executable_exit:
+        return 0.0, executable_exit
+    if side == "LONG":
+        return (executable_exit - entry_price) / entry_price * 100, executable_exit
+    return (entry_price - executable_exit) / entry_price * 100, executable_exit
+
+
 def _orderbook_sized_entry(coin: str, side_label: str, requested_vol: float) -> tuple[bool, float, str, dict | None]:
     ob = _fresh_orderbook_summary(coin)
     if not ob:
@@ -1187,16 +1208,13 @@ def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[str], 
             tp_sl_reason = None
             change_pct = 0.0
             if entry_price and entry_price > 0 and side:
-                exit_ob = _fresh_orderbook_summary(coin)
-                executable_exit = m_price
-                if exit_ob:
-                    executable_exit = exit_ob.get("bid", m_price) if side == "LONG" else exit_ob.get("ask", m_price)
-                if side == "LONG":
-                    change_pct = (executable_exit - entry_price) / entry_price * 100
-                else:
-                    change_pct = (entry_price - executable_exit) / entry_price * 100
+                change_pct, executable_exit = _real_executable_change_pct(coin, entry_price, side, m_price)
                 if change_pct <= -abs(REAL_STRATEGY["stop_against_pct"]):
                     tp_sl_reason = f"stop-against -{abs(REAL_STRATEGY['stop_against_pct']):.4f}% observed {change_pct:.4f}%"
+                elif change_pct <= -abs(REAL_SOFT_STOP_PCT):
+                    tp_sl_reason = f"soft-stop -{REAL_SOFT_STOP_PCT:.4f}% observed {change_pct:.4f}%"
+                elif _canonical(coin).upper() == "GRAM" and change_pct <= -abs(REAL_GRAM_STALE_SOFT_STOP_PCT):
+                    tp_sl_reason = f"gram-soft -{REAL_GRAM_STALE_SOFT_STOP_PCT:.4f}% observed {change_pct:.4f}%"
                 elif change_pct <= -5.0:
                     tp_sl_reason = f"stop-loss {change_pct:.1f}%"
                 elif change_pct >= 5.0:
@@ -1247,10 +1265,13 @@ def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[str], 
             effective_edge_pct = abs(effective_deviation) * 100
             if effective_edge_pct < threshold * 100:
                 continue
-            if spread_pct is not None and effective_edge_pct <= spread_pct + REAL_ENTRY_EDGE_BUFFER_PCT:
+            entry_buffer = REAL_ENTRY_EDGE_BUFFER_PCT
+            if _canonical(coin).upper() == "GRAM" and side_label == "SHORT":
+                entry_buffer = REAL_GRAM_SHORT_EDGE_BUFFER_PCT
+            if spread_pct is not None and effective_edge_pct <= spread_pct + entry_buffer:
                 print(
                     f"[TRADE] SKIP {coin}: edge {effective_edge_pct:.4f}% <= "
-                    f"spread {spread_pct:.4f}% + buffer {REAL_ENTRY_EDGE_BUFFER_PCT:.4f}%"
+                    f"spread {spread_pct:.4f}% + buffer {entry_buffer:.4f}%"
                 )
                 continue
 
@@ -1332,6 +1353,10 @@ def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[str], 
 
 def _do_close(coin: str, price: float, binance_price: float, reason: str):
     global _trade_stats, _position_entry
+    already_closing = coin in _fast_guard_closing
+    if already_closing and not str(reason).startswith(("fast-stop", "soft-stop", "gram-soft")):
+        return
+    _fast_guard_closing.add(coin)
     try:
         raw = get_open_positions()
         if not (raw.get("success") and raw.get("data")):
@@ -1409,6 +1434,8 @@ def _do_close(coin: str, price: float, binance_price: float, reason: str):
             print(f"[TRADE] CLOSE SKIP {coin} — {reason}: позицію не знайдено серед відкритих")
     except Exception as e:
         print(f"[TRADE] CLOSE ERROR {coin} — {reason} | exception: {e}")
+    finally:
+        _fast_guard_closing.discard(coin)
 
 
 def _close_all_real_positions():
@@ -1442,6 +1469,43 @@ def _close_all_real_positions():
             print(f"[STOP] Всього закрито реальних позицій: {closed}")
     except Exception as e:
         print(f"[STOP] Помилка закриття реальних позицій: {e}")
+
+
+def _fast_position_guard():
+    while True:
+        try:
+            if not _trading_enabled or not _position_entry:
+                time.sleep(FAST_GUARD_INTERVAL)
+                continue
+
+            items = list(_position_entry.items())
+            for coin, entry_info in items:
+                if coin in _fast_guard_closing:
+                    continue
+                entry_price = float(entry_info.get("entry_price") or 0)
+                side = entry_info.get("side")
+                if not entry_price or side not in ("LONG", "SHORT"):
+                    continue
+
+                change_pct, executable_exit = _real_executable_change_pct(coin, entry_price, side)
+                canonical = _canonical(coin).upper()
+                fast_stop = REAL_GRAM_FAST_STOP_PCT if canonical == "GRAM" else REAL_FAST_STOP_PCT
+                reason = None
+                if change_pct <= -abs(fast_stop):
+                    reason = f"fast-stop -{fast_stop:.4f}% observed {change_pct:.4f}%"
+                elif change_pct <= -abs(REAL_SOFT_STOP_PCT):
+                    reason = f"soft-stop -{REAL_SOFT_STOP_PCT:.4f}% observed {change_pct:.4f}%"
+                elif canonical == "GRAM" and change_pct <= -abs(REAL_GRAM_STALE_SOFT_STOP_PCT):
+                    reason = f"gram-soft -{REAL_GRAM_STALE_SOFT_STOP_PCT:.4f}% observed {change_pct:.4f}%"
+
+                if reason:
+                    print(f"[FAST] CLOSE {coin}: {reason} executable={executable_exit}")
+                    b_price = _binance_ws_prices.get(f"{_canonical(coin)}USDT") or 0
+                    _do_close(coin, executable_exit, b_price, reason)
+            time.sleep(FAST_GUARD_INTERVAL)
+        except Exception as e:
+            print(f"[FAST] guard error: {e}")
+            time.sleep(FAST_GUARD_INTERVAL)
 
 
 def _close_all_paper_positions(account: PaperAccount | None = None, reason="bot stopped", label="PAPER"):
@@ -2286,7 +2350,7 @@ def shutdown_cleanup():
 
 @app.on_event("startup")
 def start_updater():
-    global _updater_thread
+    global _updater_thread, _fast_guard_thread
     if is_auth_configured():
         print(f"[DASHBOARD] WEB_TOKEN знайдено, авторизація через MEXC web token")
     else:
@@ -2296,9 +2360,13 @@ def start_updater():
     except Exception as e:
         print(f"[DB] Не вдалось під'єднатись до PostgreSQL: {e}. Історія угод недоступна.")
     if _updater_thread and _updater_thread.is_alive():
-        return
-    _updater_thread = threading.Thread(target=update_cache, daemon=True)
-    _updater_thread.start()
+        pass
+    else:
+        _updater_thread = threading.Thread(target=update_cache, daemon=True, name="cache-updater")
+        _updater_thread.start()
+    if not (_fast_guard_thread and _fast_guard_thread.is_alive()):
+        _fast_guard_thread = threading.Thread(target=_fast_position_guard, daemon=True, name="fast-position-guard")
+        _fast_guard_thread.start()
 
 
 @app.get("/")
