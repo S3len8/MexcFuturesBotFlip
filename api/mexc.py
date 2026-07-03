@@ -1,6 +1,8 @@
 import json
 import http.client
+import hashlib
 import os
+import time
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -20,7 +22,7 @@ MEXC_AUTH_TOKEN = WEB_TOKEN
 MEXC_DEMO = os.getenv("MEXC_DEMO", "false").lower() == "true"
 
 _PUBLIC_HOST = "contract.mexc.com"
-_PRIVATE_HOST = "api.mexc.com"
+_PRIVATE_HOST = "contract.mexc.com"
 _contract_sizes: dict[str, dict] = {}
 
 _BASE_HEADERS = {
@@ -74,6 +76,16 @@ def _private_headers() -> dict:
     return {"Authorization": WEB_TOKEN}
 
 
+def _private_post_headers(data: dict | list) -> dict:
+    headers = _private_headers()
+    nonce = str(int(time.time() * 1000))
+    body = json.dumps(data, separators=(",", ":"))
+    key = hashlib.md5(f"{WEB_TOKEN}{nonce}".encode()).hexdigest()[7:]
+    headers["x-mxc-nonce"] = nonce
+    headers["x-mxc-sign"] = hashlib.md5(f"{nonce}{body}{key}".encode()).hexdigest()
+    return headers
+
+
 def _private_get(path: str, params: dict | None = None, timeout: int = 10):
     return _request(
         _PRIVATE_HOST,
@@ -86,12 +98,13 @@ def _private_get(path: str, params: dict | None = None, timeout: int = 10):
 
 
 def _private_post(path: str, data: dict | None = None, timeout: int = 10):
+    payload = data or {}
     return _request(
         _PRIVATE_HOST,
         "POST",
         path,
-        data=data or {},
-        headers=_private_headers(),
+        data=payload,
+        headers=_private_post_headers(payload),
         timeout=timeout,
     )
 
@@ -140,12 +153,27 @@ def get_open_positions(symbol: str | None = None):
     return _private_get("/private/position/open_positions", params)
 
 
+def get_historical_positions(symbol: str | None = None,
+                             start_time: int | None = None,
+                             end_time: int | None = None,
+                             page_num: int = 1,
+                             page_size: int = 100):
+    params = {"page_num": page_num, "page_size": page_size}
+    if symbol:
+        params["symbol"] = symbol
+    if start_time:
+        params["start_time"] = start_time
+    if end_time:
+        params["end_time"] = end_time
+    return _private_get("/private/position/list/history_positions", params)
+
+
 def get_order_info(order_id: str | int):
     return _private_get(f"/private/order/get/{order_id}")
 
 
 def submit_order(symbol: str, side: int, vol: float, price: float,
-                 order_type: int = 5, open_type: int = 1,
+                 order_type: int = 5, open_type: int = 2,
                  leverage: int | None = None, external_oid: str | None = None,
                  stop_loss_price: float | None = None,
                  take_profit_price: float | None = None):
@@ -165,12 +193,12 @@ def submit_order(symbol: str, side: int, vol: float, price: float,
         data["takeProfitPrice"] = take_profit_price
     if external_oid:
         data["externalOid"] = external_oid
-    return _private_post("/private/order/create", data)
+    return _private_post("/private/order/submit", data)
 
 
 def close_position(symbol: str, side: int, vol: float, price: float,
                    position_id: int | None = None, order_type: int = 5,
-                   open_type: int = 1):
+                   open_type: int = 2):
     data = {
         "symbol": symbol,
         "side": side,
@@ -181,10 +209,10 @@ def close_position(symbol: str, side: int, vol: float, price: float,
     }
     if position_id:
         data["positionId"] = position_id
-    return _private_post("/private/order/create", data)
+    return _private_post("/private/order/submit", data)
 
 
-def set_leverage(symbol: str, leverage: int, open_type: int = 1,
+def set_leverage(symbol: str, leverage: int, open_type: int = 2,
                  position_type: int = 1):
     data = {
         "symbol": symbol,
@@ -258,19 +286,34 @@ def get_orderbook_summary(symbol: str) -> dict | None:
         bids = data.get("bids", [])
         if not asks or not bids:
             return None
-        best_ask = float(asks[0][0])
-        best_bid = float(bids[0][0])
+
+        def _level_price(level) -> float:
+            if isinstance(level, dict):
+                return float(level.get("price") or level.get("p") or level.get("0"))
+            return float(level[0])
+
+        def _level_qty(level) -> float:
+            if isinstance(level, dict):
+                return float(level.get("vol") or level.get("quantity") or level.get("qty") or level.get("v") or level.get("1"))
+            return float(level[1])
+
+        best_ask = _level_price(asks[0])
+        best_bid = _level_price(bids[0])
         if best_bid <= 0:
             return None
         spread_amount = best_ask - best_bid
         spread_pct = round(spread_amount / best_bid * 100, 3)
-        ask_qty = sum(float(a[1]) for a in asks[:5])
-        bid_qty = sum(float(b[1]) for b in bids[:5])
+        ask_qty_2 = sum(_level_qty(a) for a in asks[:2])
+        bid_qty_2 = sum(_level_qty(b) for b in bids[:2])
+        ask_qty = sum(_level_qty(a) for a in asks[:5])
+        bid_qty = sum(_level_qty(b) for b in bids[:5])
         return {
             "bid": best_bid,
             "ask": best_ask,
             "spread_amount": round(spread_amount, 8),
             "spread_pct": spread_pct,
+            "bid_qty_2": round(bid_qty_2, 4),
+            "ask_qty_2": round(ask_qty_2, 4),
             "bid_qty": round(bid_qty, 4),
             "ask_qty": round(ask_qty, 4),
         }

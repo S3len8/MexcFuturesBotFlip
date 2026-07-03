@@ -16,6 +16,7 @@ from api.mexc import (get_ticker, get_open_positions, get_account_asset,
                        get_all_tickers,
                        close_position, submit_order, set_leverage,
                        calc_volume, get_max_leverage, get_order_info,
+                       get_historical_positions, get_contract_size,
                        is_auth_configured, MEXC_DEMO)
 import db
 from bot.paper_trading import PaperAccount, MARGIN_PER_TRADE, LEVERAGE, INITIAL_BALANCE
@@ -33,6 +34,9 @@ CLOSE_THRESHOLD = 0.0002
 STALE_TIMEOUT = 60
 MAX_SPREAD_PCT = 0.5
 SPREAD_REFRESH_INTERVAL = 10
+ORDERBOOK_MIN_FILL_RATIO = 1.05
+ORDERBOOK_PREFLIGHT_MAX_AGE = 10.0
+ORDERBOOK_ENTRY_LEVELS = 2
 SIGNAL_COOLDOWN = 20
 MAX_OPEN_POSITIONS = 2
 
@@ -98,6 +102,15 @@ DEFAULT_SETTINGS = {
     "stale_timeout_sec": 60,
     "session_order_limit": 12000,
     "max_orders_per_hour": 360,
+    "max_margin_usdt": 12,
+    "use_paper2_preset_for_real": False,
+    "fetch_trade_coins_only": False,
+}
+PAPER2_REAL_PRESET = {
+    "margin_fraction": 0.50,
+    "target_leverage": 50,
+    "max_trades_per_day": 5000,
+    "stale_timeout_sec": 60,
     "max_margin_usdt": 12,
 }
 
@@ -233,6 +246,7 @@ def setup_leverage_for_coins():
     coins = []
     try:
         coins = load_coins()
+        coins = _filtered_market_coins(coins)
     except Exception:
         print("[LEV] Не вдалося завантажити монети")
         return
@@ -248,11 +262,12 @@ def setup_leverage_for_coins():
                 lev = min(50, max_lev)  # auto: макс. доступне до 50x
             if lev < 1:
                 lev = 1
-            resp = set_leverage(sym, lev)
-            if resp.get("success"):
+            long_resp = set_leverage(sym, lev, open_type=2, position_type=1)
+            short_resp = set_leverage(sym, lev, open_type=2, position_type=2)
+            if long_resp.get("success") and short_resp.get("success"):
                 ok += 1
             else:
-                msg = resp.get('msg', resp.get('message', 'невідомо'))
+                msg = long_resp.get('msg', long_resp.get('message')) or short_resp.get('msg', short_resp.get('message', 'невідомо'))
                 if fail < 5:
                     print(f"[LEV] FAIL {sym}: {msg}")
                 fail += 1
@@ -283,10 +298,12 @@ _position_entry: dict[str, dict] = {}
 _trading_enabled = False
 _trade_stats = {"total": 0, "wins": 0, "losses": 0}
 _position_open_time: dict[str, float] = {}
+_pending_real_closes: list[dict] = []
 _price_history: dict[str, deque] = {}
 MAX_HISTORY = 21600  # about 6 hours at 1s
 
-_spreads: dict[str, float] = {}
+_spreads: dict[str, dict] = {}
+_spread_updated_at: dict[str, float] = {}
 _spread_cycle = 0
 
 _cache = {
@@ -431,6 +448,23 @@ def _can_open_by_order_budget(settings: dict) -> tuple[bool, str]:
     if hourly_count + 2 > hourly_limit:
         return False, f"hourly order limit {hourly_limit}"
     return True, ""
+
+
+def _real_effective_settings() -> dict:
+    settings = dict(_settings)
+    if settings.get("use_paper2_preset_for_real"):
+        settings.update(PAPER2_REAL_PRESET)
+    return settings
+
+
+def _filtered_market_coins(coins: list[str]) -> list[str]:
+    if not _settings.get("fetch_trade_coins_only") or not _trading_coins:
+        return coins
+    allowed = {_canonical(c).upper() for c in _trading_coins}
+    return [
+        coin for coin in coins
+        if coin.upper() in allowed or _canonical(coin).upper() in allowed
+    ]
 
 
 def _calc_dynamic_margin(equity: float, coin: str, deviation_abs: float,
@@ -721,9 +755,190 @@ def _real_strategy_sort_key(coin: str, mexc: dict, binance: dict) -> tuple[float
     return (-score, -abs(deviation) / threshold, coin)
 
 
+def _fresh_orderbook_summary(coin: str, max_age: float = ORDERBOOK_PREFLIGHT_MAX_AGE) -> dict | None:
+    now_ts = time.time()
+    ob = _spreads.get(coin)
+    if ob and now_ts - _spread_updated_at.get(coin, 0) <= max_age:
+        return ob
+    ob = get_orderbook_summary(f"{coin}_USDT")
+    if ob is not None:
+        _spreads[coin] = ob
+        _spread_updated_at[coin] = now_ts
+    return ob
+
+
+def _orderbook_sized_entry(coin: str, side_label: str, requested_vol: float) -> tuple[bool, float, str, dict | None]:
+    ob = _fresh_orderbook_summary(coin)
+    if not ob:
+        return False, 0.0, "стакан недоступний", None
+
+    side_qty_key = "ask_qty_2" if side_label == "LONG" else "bid_qty_2"
+    available = float(ob.get(side_qty_key) or 0)
+    required = requested_vol * ORDERBOOK_MIN_FILL_RATIO
+    if available >= required:
+        return True, requested_vol, "", ob
+
+    symbol = f"{coin}_USDT"
+    contract = get_contract_size(symbol)
+    min_vol = float(contract.get("minVol", 1))
+    vol_scale = int(contract.get("volScale", 0))
+    adjusted_vol = max(0.0, round(available / ORDERBOOK_MIN_FILL_RATIO, vol_scale))
+    if adjusted_vol < min_vol:
+        return (
+            False,
+            0.0,
+            f"стакан {side_qty_key}={available:.4f} < мінімум {min_vol} для входу",
+            ob,
+        )
+
+    return (
+        True,
+        adjusted_vol,
+        f"зменшено vol {requested_vol} -> {adjusted_vol}, бо {side_qty_key}={available:.4f}",
+        ob,
+    )
+
+
+def _orderbook_allows_entry(coin: str, side_label: str, vol: float) -> tuple[bool, str, dict | None]:
+    ok, _, reason, ob = _orderbook_sized_entry(coin, side_label, vol)
+    return ok, reason, ob
+
+
+def _wait_for_open_position(symbol: str, position_type: int, timeout_sec: float = 3.0) -> dict | None:
+    deadline = time.time() + timeout_sec
+    while time.time() < deadline:
+        try:
+            raw = get_open_positions(symbol)
+            if raw.get("success"):
+                for pos in raw.get("data", []):
+                    if pos.get("symbol") != symbol:
+                        continue
+                    if int(pos.get("positionType", 0)) != position_type:
+                        continue
+                    if float(pos.get("holdVol", 0)) > 0:
+                        return pos
+        except Exception:
+            pass
+        time.sleep(0.4)
+    return None
+
+
+def _history_positions_list(resp: dict) -> list[dict]:
+    data = resp.get("data") if isinstance(resp, dict) else None
+    if isinstance(data, list):
+        return data
+    if isinstance(data, dict):
+        result = data.get("resultList")
+        if isinstance(result, list):
+            return result
+    return []
+
+
+def _float_value(payload: dict, *keys: str, default: float = 0.0) -> float:
+    for key in keys:
+        value = payload.get(key)
+        if value is None or value == "":
+            continue
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            continue
+    return default
+
+
+def _save_real_close(record: dict, exchange_pos: dict | None = None):
+    global _trade_stats
+    exchange_pos = exchange_pos or {}
+    entry_price = _float_value(exchange_pos, "openAvgPrice", "holdAvgPrice", default=record["entry_price"])
+    exit_price = _float_value(exchange_pos, "closeAvgPrice", "newCloseAvgPrice", default=record["exit_price"])
+    volume = _float_value(exchange_pos, "closeVol", default=record["volume"])
+    pnl = _float_value(exchange_pos, "realised", default=record["pnl"])
+    pnl_percent = record["pnl_percent"]
+    profit_ratio = exchange_pos.get("profitRatio")
+    if profit_ratio not in (None, ""):
+        try:
+            pnl_percent = float(profit_ratio) * 100
+        except (TypeError, ValueError):
+            pass
+    exit_fee = abs(_float_value(exchange_pos, "totalFee", "fee", default=record["exit_fee"]))
+    entry_fee = record["entry_fee"]
+
+    _trade_stats["total"] += 1
+    if pnl >= 0:
+        _trade_stats["wins"] += 1
+    else:
+        _trade_stats["losses"] += 1
+
+    e_binance = record["entry_binance"]
+    exit_binance_text = f"{record['exit_binance']:.4f}" if record["exit_binance"] else "-"
+    source = "MEXC" if exchange_pos else "local"
+    print(f"[EXIT] SAVED {record['side']} {record['coin']} | {record['reason']} | "
+          f"{source} PnL={pnl:+.4f}$ | MEXC: {entry_price:.4f} -> {exit_price:.4f} | "
+          f"BINANCE: {e_binance:.4f} -> {exit_binance_text} | held={record['time_held']:.0f}s vol={volume}")
+
+    db.save_trade(
+        symbol=record["coin"],
+        side=record["side"],
+        entry_price=entry_price,
+        exit_price=exit_price,
+        volume=volume,
+        pnl=pnl,
+        pnl_percent=pnl_percent,
+        reason=record["reason"],
+        opened_at=record["opened_at"],
+        entry_binance_price=e_binance,
+        exit_binance_price=record["exit_binance"],
+        entry_fee=entry_fee,
+        exit_fee=exit_fee,
+    )
+    _write_real_trades_csv()
+    total_fee = entry_fee + exit_fee
+    if _settings.get("fee_kill_switch", True) and total_fee > 0:
+        _trigger_fee_kill(f"Non-zero fee detected on {record['coin']}: {total_fee}", close_positions=True)
+
+
+def _sync_pending_real_closes(force: bool = False):
+    if not _pending_real_closes:
+        return
+
+    now_ts = time.time()
+    ready = [
+        r for r in _pending_real_closes
+        if force or now_ts - r.get("queued_at", now_ts) >= 1.0 or r.get("attempts", 0) > 0
+    ]
+    if not ready:
+        return
+
+    start_ms = int((min((r.get("opened_at") or now_ts) for r in ready) - 300) * 1000)
+    end_ms = int((now_ts + 60) * 1000)
+    try:
+        resp = get_historical_positions(start_time=start_ms, end_time=end_ms, page_size=100)
+        history = _history_positions_list(resp)
+    except Exception as e:
+        print(f"[EXIT] MEXC history sync failed: {e}")
+        history = []
+
+    by_id = {str(item.get("positionId")): item for item in history if item.get("positionId") is not None}
+    remaining = []
+    for record in _pending_real_closes:
+        match = by_id.get(str(record.get("position_id")))
+        if match:
+            _save_real_close(record, match)
+            continue
+        record["attempts"] = record.get("attempts", 0) + 1
+        if force or record["attempts"] >= 3:
+            print(f"[EXIT] MEXC history missing {record['coin']} positionId={record.get('position_id')}; saving local PnL fallback")
+            _save_real_close(record, None)
+        else:
+            remaining.append(record)
+
+    _pending_real_closes[:] = remaining
+
+
 def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[str], account: dict):
     global _trade_stats, _position_open_time, _spreads, _daily_trades, _daily_trades_date
     if _fee_kill_triggered:
+        _sync_pending_real_closes()
         return
     now_ts = time.time()
 
@@ -733,7 +948,7 @@ def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[str], 
         _daily_trades = 0
         _daily_trades_date = today
 
-    s = _settings
+    s = _real_effective_settings()
     margin_fraction = s.get("margin_fraction", 0.25)
     target_leverage = s.get("target_leverage", 0)
     max_trades = s.get("max_trades_per_day", 100)
@@ -806,6 +1021,7 @@ def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[str], 
                 ob = get_orderbook_summary(f"{coin}_USDT")
                 if ob is not None:
                     _spreads[coin] = ob
+                    _spread_updated_at[coin] = now_ts
             spread_pct = ob.get("spread_pct", 999) if ob else None
             if spread_pct is not None and spread_pct > MAX_SPREAD_PCT:
                 print(f"[TRADE] SKIP {coin}: спред {spread_pct:.2f}% > {MAX_SPREAD_PCT}%")
@@ -840,16 +1056,29 @@ def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[str], 
                 leverage = 1
             position_value = margin * leverage
             vol = calc_volume(sym, position_value, m_price)
+            ok_book, sized_vol, book_reason, ob = _orderbook_sized_entry(coin, side_label, vol)
+            if not ok_book:
+                print(f"[TRADE] SKIP {coin}: {book_reason}")
+                continue
+            if sized_vol != vol:
+                print(f"[TRADE] SIZE {coin}: {book_reason}")
+                vol = sized_vol
             try:
                 side = 1 if deviation > 0 else 3
                 label = side_label
-                resp = submit_order(sym, side, vol, m_price, order_type=4, leverage=leverage)
+                position_type = 1 if side == 1 else 2
+                resp = submit_order(sym, side, vol, 0, order_type=5, open_type=2, leverage=leverage)
                 if resp.get("success"):
-                    pos_set.add(coin)
                     _record_real_order()
+                    opened_pos = _wait_for_open_position(sym, position_type)
+                    if not opened_pos:
+                        print(f"[TRADE] PENDING {label} {coin} | market order accepted, але позицію ще не підтверджено")
+                        continue
+                    pos_set.add(coin)
                     entry_fee = _fee_from_order_response(resp)
+                    real_entry = float(opened_pos.get("holdAvgPrice") or m_price)
                     _position_entry[coin] = {
-                        "entry_price": m_price,
+                        "entry_price": real_entry,
                         "entry_binance": b_price,
                         "opened_at": time.time(),
                         "side": label,
@@ -858,7 +1087,7 @@ def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[str], 
                     _position_open_time[coin] = time.time()
                     _daily_trades += 1
                     print(f"[ENTER] {label} {coin} | dev={dev_pct:+.4f}% | score={score:.2f} | MEXC={m_price:.4f} BINANCE={b_price:.4f} "
-                          f"| margin=${margin:.2f} lev={leverage}x vol={vol}")
+                          f"| market fill={real_entry:.4f} | margin=${margin:.2f} cross={leverage}x vol={vol}")
                     if _settings.get("fee_kill_switch", True) and entry_fee > 0:
                         _trigger_fee_kill(f"Non-zero entry fee detected on {coin}: {entry_fee}", close_positions=True)
                         return
@@ -875,6 +1104,7 @@ def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[str], 
     for sym in list(_position_open_time.keys()):
         if sym not in pos_set:
             del _position_open_time[sym]
+    _sync_pending_real_closes()
 
 
 def _do_close(coin: str, price: float, binance_price: float, reason: str):
@@ -909,18 +1139,15 @@ def _do_close(coin: str, price: float, binance_price: float, reason: str):
                     symbol=p["symbol"],
                     side=close_side,
                     vol=volume,
-                    price=price,
+                    price=0,
                     position_id=p["positionId"],
+                    order_type=5,
+                    open_type=2,
                 )
 
                 if close_resp.get("success"):
                     _record_real_order()
                     exit_fee = _fee_from_order_response(close_resp)
-                    _trade_stats["total"] += 1
-                    if pnl >= 0:
-                        _trade_stats["wins"] += 1
-                    else:
-                        _trade_stats["losses"] += 1
                     time_held = time.time() - opened_ts if opened_ts else 0
                     entry_info = _position_entry.pop(coin, {})
                     e_binance = entry_info.get("entry_binance") or 0
@@ -931,26 +1158,26 @@ def _do_close(coin: str, price: float, binance_price: float, reason: str):
                           f"BINANCE: {e_binance:.4f} -> {exit_binance_text} | "
                           f"dev={((price-entry_price)/entry_price*100):+.4f}% | "
                           f"PnL={pnl:+.2f}$ held={time_held:.0f}s vol={volume}")
-
-                    db.save_trade(
-                        symbol=coin,
-                        side=side_str,
-                        entry_price=entry_price,
-                        exit_price=price,
-                        volume=volume,
-                        pnl=pnl,
-                        pnl_percent=pnl_percent,
-                        reason=reason,
-                        opened_at=opened_ts,
-                        entry_binance_price=e_binance,
-                        exit_binance_price=binance_price,
-                        entry_fee=entry_fee,
-                        exit_fee=exit_fee,
-                    )
-                    _write_real_trades_csv()
-                    total_fee = entry_fee + exit_fee
-                    if _settings.get("fee_kill_switch", True) and total_fee > 0:
-                        _trigger_fee_kill(f"Non-zero fee detected on {coin}: {total_fee}", close_positions=True)
+                    _pending_real_closes.append({
+                        "coin": coin,
+                        "symbol": p["symbol"],
+                        "position_id": p.get("positionId"),
+                        "side": side_str,
+                        "entry_price": entry_price,
+                        "exit_price": price,
+                        "volume": volume,
+                        "pnl": pnl,
+                        "pnl_percent": pnl_percent,
+                        "reason": reason,
+                        "opened_at": opened_ts,
+                        "entry_binance": e_binance,
+                        "exit_binance": binance_price,
+                        "entry_fee": entry_fee,
+                        "exit_fee": exit_fee,
+                        "time_held": time_held,
+                        "queued_at": time.time(),
+                        "attempts": 0,
+                    })
                 else:
                     msg = close_resp.get('msg', close_resp.get('message', 'невідома помилка'))
                     print(f"[TRADE] CLOSE FAIL {coin} — {reason} | {msg} | код={close_resp.get('code', '?')}")
@@ -977,8 +1204,10 @@ def _close_all_real_positions():
                 symbol=p["symbol"],
                 side=close_side,
                 vol=float(p["holdVol"]),
-                price=price,
+                price=0,
                 position_id=p["positionId"],
+                order_type=5,
+                open_type=2,
             )
             if resp.get("success"):
                 _record_real_order()
@@ -1588,9 +1817,10 @@ def update_cache():
             raw_positions = None
 
             with ThreadPoolExecutor(max_workers=8) as pool:
+                active_coins = _filtered_market_coins(coins)
                 tasks = {
-                    pool.submit(fetch_mexc_prices, coins): "mexc",
-                    pool.submit(fetch_binance_prices, coins): "binance",
+                    pool.submit(fetch_mexc_prices, active_coins): "mexc",
+                    pool.submit(fetch_binance_prices, active_coins): "binance",
                     pool.submit(get_account_asset): "account",
                     pool.submit(get_open_positions): "positions",
                 }
@@ -1672,15 +1902,16 @@ def update_cache():
             coins_data = []
             spread_priority: list[str] = []
             SPREAD_BUDGET = 20
+            selected_real = {_canonical(c).upper() for c in _trading_coins}
 
-            for coin in coins:
+            for coin in active_coins:
                 b = binance_prices.get(f"{_canonical(coin)}USDT")
                 m = mexc_prices.get(coin)
                 if b and m:
                     dev_val = (b - m) / m * 100
                     deviation = round(dev_val, 3)
                     in_pos = coin in pos_set
-                    if abs(dev_val) >= 0.05 or in_pos:
+                    if abs(dev_val) >= 0.05 or in_pos or _canonical(coin).upper() in selected_real:
                         spread_priority.append(coin)
                     # price history
                     if coin not in _price_history:
@@ -1708,13 +1939,17 @@ def update_cache():
             # ── batch spread refresh ─────────────────────────────────────
             global _spread_cycle
             _spread_cycle += 1
-            if len(spread_priority) < SPREAD_BUDGET and coins:
-                n = len(coins)
+            if len(spread_priority) < SPREAD_BUDGET and active_coins:
+                n = len(active_coins)
                 start = (_spread_cycle * SPREAD_BUDGET) % n
                 for i in range(SPREAD_BUDGET - len(spread_priority)):
-                    c = coins[(start + i) % n]
+                    c = active_coins[(start + i) % n]
                     if c not in spread_priority:
                         spread_priority.append(c)
+            spread_priority = [
+                c for c in dict.fromkeys(spread_priority)
+                if now_ts - _spread_updated_at.get(c, 0) >= SPREAD_REFRESH_INTERVAL
+            ][:SPREAD_BUDGET]
             if spread_priority:
                 with ThreadPoolExecutor(max_workers=SPREAD_BUDGET) as pool:
                     fut = {pool.submit(get_orderbook_summary, f"{c}_USDT"): c for c in spread_priority}
@@ -1723,6 +1958,7 @@ def update_cache():
                             ob = f.result()
                             if ob is not None:
                                 _spreads[fut[f]] = ob
+                                _spread_updated_at[fut[f]] = time.time()
                         except Exception:
                             pass
 
@@ -1732,7 +1968,7 @@ def update_cache():
                     update_cache._diag_cycle = 0
                 update_cache._diag_cycle += 1
                 if update_cache._diag_cycle % 5 == 0:
-                    dev_coins = sum(1 for c in coins if abs(
+                    dev_coins = sum(1 for c in active_coins if abs(
                         ((binance_prices.get(f"{_canonical(c)}USDT") or 0) - (mexc_prices.get(c) or 0)) / (mexc_prices.get(c) or 1)
                     ) >= DEFAULT_ENTRY_THRESHOLD)
                     lines = [f"[DIAG] Цикл #{update_cache._diag_cycle}: equity=${account.get('equity', 0):.2f}, "
@@ -1747,15 +1983,15 @@ def update_cache():
                             lines.append(f"  {c}: dev={d:+.4f}% age={age:.0f}s MEXC={mp} BINANCE={bp}")
                     for l in lines:
                         print(l)
-                run_trading(mexc_prices, binance_prices, coins, pos_set, account)
+                run_trading(mexc_prices, binance_prices, active_coins, pos_set, account)
 
             # ── paper trading ────────────────────────────────────────────
             if _paper_enabled:
-                paper_run_trading(mexc_prices, binance_prices, coins)
+                paper_run_trading(mexc_prices, binance_prices, active_coins)
             if _paper2_enabled:
-                paper2_run_trading(mexc_prices, binance_prices, coins)
+                paper2_run_trading(mexc_prices, binance_prices, active_coins)
             if _paper3_enabled:
-                paper3_run_trading(mexc_prices, binance_prices, coins)
+                paper3_run_trading(mexc_prices, binance_prices, active_coins)
 
             # ── publish cache ────────────────────────────────────────────
             _cache = {
@@ -1778,6 +2014,8 @@ def update_cache():
                 "settings": _settings,
                 "real_strategy": {
                     "settings": REAL_STRATEGY,
+                    "use_paper2_preset": bool(_settings.get("use_paper2_preset_for_real")),
+                    "effective_settings": _real_effective_settings(),
                     "auto_bans": [
                         {
                             "pair": key,
@@ -1956,8 +2194,10 @@ async def api_close_position(req: Request):
                     symbol=p["symbol"],
                     side=close_side,
                     vol=float(p["holdVol"]),
-                    price=float(p.get("markPrice", 0)),
+                    price=0,
                     position_id=p["positionId"],
+                    order_type=5,
+                    open_type=2,
                 )
                 if close_resp.get("success"):
                     print(f"[DASHBOARD] Ручне закриття {symbol} — успішно")

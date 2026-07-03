@@ -917,6 +917,14 @@ td.open-status.closed { background: rgba(156,163,175,0.15); color: #9CA3AF; }
   <div class="modal" style="max-width:450px">
     <h3>⚙ Налаштування торгівлі</h3>
     <div style="display:flex;flex-direction:column;gap:16px;margin:16px 0">
+      <label style="display:flex;align-items:center;gap:10px;font-size:13px;color:#F3F4F6">
+        <input type="checkbox" id="sUsePaper2Preset" style="width:16px;height:16px;accent-color:#10B981">
+        <span>Real Trading: use Paper2 preset only</span>
+      </label>
+      <label style="display:flex;align-items:center;gap:10px;font-size:13px;color:#F3F4F6">
+        <input type="checkbox" id="sFetchTradeCoinsOnly" style="width:16px;height:16px;accent-color:#10B981">
+        <span>Оновлювати ціни тільки для торгового списку</span>
+      </label>
       <div>
         <label style="font-size:12px;color:#9CA3AF;display:block;margin-bottom:4px">Маржа на угоду (% від балансу)</label>
         <input type="number" id="sMargin" step="0.01" min="0.01" max="1" style="width:100%;background:#0B0F19;color:#F3F4F6;border:1px solid #1F2937;border-radius:8px;padding:10px 12px;font-family:'Inter',sans-serif;font-size:14px;outline:none">
@@ -1288,14 +1296,27 @@ document.getElementById('coinsModalSave').addEventListener('click', async () => 
 document.getElementById('coinsModal').addEventListener('click', function(e) { if (e.target === this) this.classList.remove('active'); });
 
 // Settings management
+function updateRealSettingsInputs() {
+  const usePreset = document.getElementById('sUsePaper2Preset').checked;
+  ['sMargin', 'sLeverage', 'sMaxTrades', 'sStaleTimeout'].forEach(id => {
+    const el = document.getElementById(id);
+    el.disabled = usePreset;
+    el.style.opacity = usePreset ? '0.45' : '1';
+  });
+}
+
 document.getElementById('settingsBtn').addEventListener('click', () => {
   const s = window._lastSettings || {};
   document.getElementById('sMargin').value = s.margin_fraction ?? 0.25;
   document.getElementById('sLeverage').value = s.target_leverage || '';
   document.getElementById('sMaxTrades').value = s.max_trades_per_day ?? 100;
   document.getElementById('sStaleTimeout').value = s.stale_timeout_sec ?? 180;
+  document.getElementById('sUsePaper2Preset').checked = !!s.use_paper2_preset_for_real;
+  document.getElementById('sFetchTradeCoinsOnly').checked = !!s.fetch_trade_coins_only;
+  updateRealSettingsInputs();
   document.getElementById('settingsModal').classList.add('active');
 });
+document.getElementById('sUsePaper2Preset').addEventListener('change', updateRealSettingsInputs);
 document.getElementById('settingsModalCancel').addEventListener('click', () => {
   document.getElementById('settingsModal').classList.remove('active');
 });
@@ -1305,6 +1326,8 @@ document.getElementById('settingsModalSave').addEventListener('click', async () 
     target_leverage: parseInt(document.getElementById('sLeverage').value) || 0,
     max_trades_per_day: parseInt(document.getElementById('sMaxTrades').value) || 100,
     stale_timeout_sec: parseInt(document.getElementById('sStaleTimeout').value) || 180,
+    use_paper2_preset_for_real: document.getElementById('sUsePaper2Preset').checked,
+    fetch_trade_coins_only: document.getElementById('sFetchTradeCoinsOnly').checked,
   };
   try {
     const r = await fetch('/api/settings', {
