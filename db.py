@@ -1,10 +1,15 @@
+import asyncio
 import os
 import time
+from functools import partial
 from datetime import datetime, timezone
 from dotenv import load_dotenv
 from pathlib import Path
 
+from utils.logging_config import get_logger
+
 load_dotenv(Path(__file__).parent / ".env")
+logger = get_logger(__name__)
 
 DB_CONFIG = {
     "host": os.getenv("DB_HOST", "localhost"),
@@ -40,7 +45,7 @@ def init_db():
             cur.execute(f'CREATE DATABASE "{DB_CONFIG["dbname"]}"')
             cur.close()
             tmp.close()
-            print(f"[DB] Базу {DB_CONFIG['dbname']} створено")
+            logger.info("[DB] Database %s created", DB_CONFIG["dbname"])
             conn = psycopg2.connect(**DB_CONFIG)
         except Exception:
             raise
@@ -156,7 +161,7 @@ def init_db():
     cur.close()
     global _conn
     _conn = conn
-    print("[DB] Таблицю closed_trades ініціалізовано")
+    logger.info("[DB] Trade tables initialized")
 
 
 def _ensure_paper2_table(cur):
@@ -293,7 +298,7 @@ def save_trade(symbol: str, side: str, entry_price: float, exit_price: float,
         ))
         cur.close()
     except Exception as e:
-        print(f"[DB] Помилка збереження угоди: {e}")
+        logger.exception("[DB] Trade save error: %s", e)
 
 
 def get_trade_history(limit: int = 100) -> list[dict]:
@@ -352,7 +357,7 @@ def get_trade_history(limit: int = 100) -> list[dict]:
             for r in rows
         ]
     except Exception as e:
-        print(f"[DB] Помилка читання історії: {e}")
+        logger.exception("[DB] Trade history read error: %s", e)
         return []
 
 
@@ -408,7 +413,7 @@ def _save_paper_trade_to_table(table: str, symbol: str, side: str, entry_price: 
             ))
         cur.close()
     except Exception as e:
-        print(f"[DB] {table} save error: {e}")
+        logger.exception("[DB] %s save error: %s", table, e)
 
 
 def save_paper_trade(symbol: str, side: str, entry_price: float, exit_price: float,
@@ -514,5 +519,45 @@ def _get_paper_trade_history_from_table(table: str, limit: int = 100) -> list[di
             result.append(item)
         return result
     except Exception as e:
-        print(f"[DB] {table} history read error: {e}")
+        logger.exception("[DB] %s history read error: %s", table, e)
         return []
+
+
+async def _to_thread(func, *args, **kwargs):
+    return await asyncio.to_thread(partial(func, *args, **kwargs))
+
+
+async def init_db_async():
+    return await _to_thread(init_db)
+
+
+async def save_trade_async(**kwargs):
+    return await _to_thread(save_trade, **kwargs)
+
+
+async def save_paper_trade_async(**kwargs):
+    return await _to_thread(save_paper_trade, **kwargs)
+
+
+async def save_paper2_trade_async(**kwargs):
+    return await _to_thread(save_paper2_trade, **kwargs)
+
+
+async def save_paper3_trade_async(**kwargs):
+    return await _to_thread(save_paper3_trade, **kwargs)
+
+
+async def get_trade_history_async(limit: int = 100) -> list[dict]:
+    return await _to_thread(get_trade_history, limit)
+
+
+async def get_paper_trade_history_async(limit: int = 100) -> list[dict]:
+    return await _to_thread(get_paper_trade_history, limit)
+
+
+async def get_paper2_trade_history_async(limit: int = 100) -> list[dict]:
+    return await _to_thread(get_paper2_trade_history, limit)
+
+
+async def get_paper3_trade_history_async(limit: int = 100) -> list[dict]:
+    return await _to_thread(get_paper3_trade_history, limit)

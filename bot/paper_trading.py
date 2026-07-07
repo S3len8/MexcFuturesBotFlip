@@ -1,5 +1,5 @@
+import asyncio
 import time
-import json
 import os
 from pathlib import Path
 from datetime import datetime
@@ -7,6 +7,10 @@ from dataclasses import dataclass, asdict
 from typing import Optional
 
 from api.mexc import calc_volume
+from utils import json_compat as json
+from utils.logging_config import get_logger
+
+logger = get_logger(__name__)
 
 DATA_FILE = str(Path(__file__).parent.parent / "paper_trades.json")
 
@@ -186,8 +190,24 @@ class PaperAccount:
                     **self.db_extra,
                 )
             except Exception as e:
-                print(f"[PAPER][DB] save failed: {e}")
+                logger.exception("[PAPER][DB] save failed: %s", e)
         self.save()
+
+    async def close_position_async(
+        self,
+        symbol: str,
+        price: float,
+        reason: str = "convergence",
+        *,
+        exit_binance_price: Optional[float] = None,
+    ):
+        await asyncio.to_thread(
+            self.close_position,
+            symbol,
+            price,
+            reason,
+            exit_binance_price=exit_binance_price,
+        )
 
     def update_prices(self, prices: dict[str, float]):
         unrealized = 0.0
@@ -252,7 +272,7 @@ class PaperAccount:
             "losses": self.losses,
             "trades": [asdict(t) for t in self.trade_history[-1000:]],
         }
-        with open(self.data_file, "w") as f:
+        with open(self.data_file, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2, default=str)
         self._save_csv()
 
@@ -307,7 +327,7 @@ class PaperAccount:
         if not os.path.exists(self.data_file):
             return
         try:
-            with open(self.data_file) as f:
+            with open(self.data_file, encoding="utf-8") as f:
                 data = json.load(f)
             self.balance = data.get("balance", INITIAL_BALANCE)
             self.margin_used = data.get("margin_used", 0.0)

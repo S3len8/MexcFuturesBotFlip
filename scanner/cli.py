@@ -1,11 +1,16 @@
 import os
 import time
+import functools
 from pathlib import Path
 from datetime import datetime
 
 from exchange.binance import fetch_prices as fetch_binance_prices
 from exchange.mexc import MEXC_DEMO
 from scanner.zero_fee import load_coins, fetch_mexc_prices, _canonical
+from utils.logging_config import get_logger, log_print
+
+logger = get_logger(__name__)
+print = functools.partial(log_print, logger)
 
 POLL_INTERVAL = 1.5
 

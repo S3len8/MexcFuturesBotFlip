@@ -1,31 +1,42 @@
 import time
-import json
 import asyncio
 import threading
 import functools
 import math
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, FileResponse
 import uvicorn
-import requests
 import websockets
 
+from utils import json_compat as json
+from utils.logging_config import get_logger, log_print
 from api.mexc import (get_ticker, get_open_positions, get_account_asset,
                        get_zero_fee_symbols, get_orderbook_summary,
                        get_all_tickers,
                        close_position, submit_order, set_leverage,
                        calc_volume, get_max_leverage, get_order_info,
                        get_historical_positions, get_contract_size,
-                       is_auth_configured, MEXC_DEMO)
+                       is_auth_configured, MEXC_DEMO,
+                       get_open_positions_async, get_account_asset_async,
+                       get_zero_fee_symbols_async, get_orderbook_summary_async,
+                       get_all_tickers_async, get_ticker_async,
+                       close_position_async,
+                       submit_order_async, set_leverage_async,
+                       get_max_leverage_async, get_order_info_async,
+                       get_historical_positions_async, get_contract_size_async)
+from exchange.binance import fetch_prices_async as fetch_binance_prices_async
 import db
 from bot.paper_trading import PaperAccount, MARGIN_PER_TRADE, LEVERAGE, INITIAL_BALANCE
 
+logger = get_logger(__name__)
+print = functools.partial(log_print, logger)
+
 BINANCE_API = "https://fapi.binance.com"
-_requests_session = requests.Session()
 POLL_INTERVAL = 1.0
 ENTRY_THRESHOLDS = {
     "GRAM": 0.0003,
@@ -257,6 +268,12 @@ def load_coins():
     return [c for c in all_coins if not c.upper().endswith("STOCK") and c.upper() not in NON_CRYPTO]
 
 
+async def load_coins_async():
+    raw = await get_zero_fee_symbols_async()
+    all_coins = sorted([s.replace("_USDT", "") for s in raw], key=lambda x: x)
+    return [c for c in all_coins if not c.upper().endswith("STOCK") and c.upper() not in NON_CRYPTO]
+
+
 def setup_leverage_for_coins():
     target = _settings.get("target_leverage", 0)
     coins = []
@@ -310,6 +327,53 @@ def _bg_setup_leverage():
     finally:
         _leverage_setup_lock.release()
 
+
+async def setup_leverage_for_coins_async():
+    target = _settings.get("target_leverage", 0)
+    try:
+        coins = _filtered_market_coins(await load_coins_async())
+    except Exception:
+        print("[LEV] Не вдалося завантажити монети")
+        return
+    ok = 0
+    fail = 0
+    for coin in coins:
+        try:
+            sym = f"{coin}_USDT"
+            max_lev = await get_max_leverage_async(sym)
+            lev = min(target, max_lev) if target and target > 0 else min(50, max_lev)
+            lev = max(1, lev)
+            long_resp, short_resp = await asyncio.gather(
+                set_leverage_async(sym, lev, open_type=2, position_type=1),
+                set_leverage_async(sym, lev, open_type=2, position_type=2),
+            )
+            if long_resp.get("success") and short_resp.get("success"):
+                ok += 1
+            else:
+                msg = long_resp.get("msg", long_resp.get("message")) or short_resp.get("msg", short_resp.get("message", "unknown"))
+                if fail < 5:
+                    print(f"[LEV] FAIL {sym}: {msg}")
+                fail += 1
+        except Exception as e:
+            if fail < 5:
+                print(f"[LEV] ERROR {coin}: {e}")
+            fail += 1
+        await asyncio.sleep(1.1)
+    print(f"[LEV] Плече встановлено: {ok} OK, {fail} FAIL (ціль={target}x)")
+
+
+async def _bg_setup_leverage_async():
+    global _leverage_setup_done
+    if _leverage_setup_done:
+        return
+    if not _leverage_setup_lock.acquire(blocking=False):
+        return
+    try:
+        await setup_leverage_for_coins_async()
+        _leverage_setup_done = True
+    finally:
+        _leverage_setup_lock.release()
+
 _position_entry: dict[str, dict] = {}
 _trading_enabled = False
 _trade_stats = {"total": 0, "wins": 0, "losses": 0}
@@ -348,8 +412,8 @@ _cache = {
     "orders_last_hour": 0,
     "updated_at": "",
 }
-_updater_thread: threading.Thread | None = None
-_fast_guard_thread: threading.Thread | None = None
+_updater_thread: asyncio.Task | None = None
+_fast_guard_thread: asyncio.Task | None = None
 _fast_guard_closing: set[str] = set()
 
 _paper_account = PaperAccount()
@@ -600,6 +664,26 @@ def _fee_from_order_response(resp: dict) -> float:
     return 0.0
 
 
+async def _fee_from_order_response_async(resp: dict) -> float:
+    fee = _extract_fee_amount(resp)
+    if fee > 0:
+        return fee
+    order_id = _order_id_from_response(resp)
+    if not order_id:
+        return 0.0
+    for _ in range(3):
+        try:
+            info = await get_order_info_async(order_id)
+            fee = _extract_fee_amount(info)
+            if fee > 0:
+                return fee
+        except Exception as e:
+            print(f"[FEE] Order fee check failed for {order_id}: {e}")
+            return 0.0
+        await asyncio.sleep(0.4)
+    return 0.0
+
+
 def _trigger_fee_kill(reason: str, close_positions: bool = True):
     global _trading_enabled, _fee_kill_triggered, _fee_kill_reason
     if _fee_kill_triggered:
@@ -622,23 +706,21 @@ def fetch_binance_prices(symbols: list[str]) -> dict:
     missing = [s for s in symbols if f"{_canonical(s)}USDT" not in result]
     if not missing:
         return result
-    wanted = {f"{_canonical(s)}USDT" for s in missing}
     try:
-        r = _requests_session.get(f"{BINANCE_API}/fapi/v1/ticker/bookTicker", timeout=10)
-        r.raise_for_status()
-        now_ts = time.time()
-        for item in r.json():
-            symbol = item.get("symbol")
-            if symbol not in wanted:
-                continue
-            bid = float(item["bidPrice"])
-            ask = float(item["askPrice"])
-            _binance_books[symbol] = {"bid": bid, "ask": ask}
-            _binance_books_ts[symbol] = now_ts
-            result[symbol] = (bid + ask) / 2
-        return result
-    except Exception:
-        return result
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(fetch_binance_prices_dashboard_async(symbols))
+    return result
+
+
+async def fetch_binance_prices_dashboard_async(symbols: list[str]) -> dict:
+    if not symbols:
+        return {}
+    result = _fresh_binance_ws_prices(symbols)
+    missing = [s for s in symbols if f"{_canonical(s)}USDT" not in result]
+    if missing:
+        result.update(await fetch_binance_prices_async(missing))
+    return result
 
 
 _mexc_ticker_fallback = False
@@ -679,6 +761,42 @@ def fetch_mexc_prices(symbols: list[str]) -> dict:
                     result[fut[f]] = price
             except Exception:
                 pass
+    if not _mexc_ticker_logged:
+        print(f"[TICKER] Fallback отримав {len(result)} цін з {len(symbols)}")
+        _mexc_ticker_logged = True
+    return result
+
+
+async def fetch_mexc_prices_async(symbols: list[str]) -> dict:
+    global _mexc_ticker_fallback, _mexc_ticker_logged
+    result = _fresh_mexc_ws_prices(symbols)
+    missing = [s for s in symbols if s not in result]
+    if not missing:
+        return result
+    if not _mexc_ticker_fallback:
+        try:
+            all_prices = await get_all_tickers_async()
+            found = len([c for c in missing if c in all_prices])
+            if not _mexc_ticker_logged:
+                print(f"[TICKER] Batch отримав {len(all_prices)} всього, {found} з {len(missing)} missing монет")
+                _mexc_ticker_logged = True
+            if found > 0:
+                result.update({c: all_prices[c] for c in missing if c in all_prices})
+                return result
+            print("[TICKER] Batch повернув 0 співпадінь, перемикаюсь на fallback")
+        except Exception as e:
+            print(f"[TICKER] Batch помилка: {e}, перемикаюсь на fallback")
+            _mexc_ticker_fallback = True
+
+    async def _fetch_one(c):
+        try:
+            ticker = await get_ticker_async(f"{c}_USDT")
+            return c, float(ticker["data"]["lastPrice"])
+        except Exception:
+            return c, None
+
+    pairs = await asyncio.gather(*(_fetch_one(c) for c in missing))
+    result.update({coin: price for coin, price in pairs if price is not None})
     if not _mexc_ticker_logged:
         print(f"[TICKER] Fallback отримав {len(result)} цін з {len(symbols)}")
         _mexc_ticker_logged = True
@@ -990,9 +1108,34 @@ def _fresh_orderbook_summary(coin: str, max_age: float = ORDERBOOK_PREFLIGHT_MAX
     return ob
 
 
+async def _fresh_orderbook_summary_async(coin: str, max_age: float = ORDERBOOK_PREFLIGHT_MAX_AGE) -> dict | None:
+    now_ts = time.time()
+    ob = _spreads.get(coin)
+    if ob and now_ts - _spread_updated_at.get(coin, 0) <= max_age:
+        return ob
+    ob = await get_orderbook_summary_async(f"{coin}_USDT")
+    if ob is not None:
+        _spreads[coin] = ob
+        _spread_updated_at[coin] = now_ts
+    return ob
+
+
 def _real_executable_change_pct(coin: str, entry_price: float, side: str,
                                 fallback_price: float | None = None) -> tuple[float, float]:
     ob = _fresh_orderbook_summary(coin, max_age=0.5)
+    executable_exit = fallback_price or 0.0
+    if ob:
+        executable_exit = ob.get("bid", executable_exit) if side == "LONG" else ob.get("ask", executable_exit)
+    if not entry_price or entry_price <= 0 or not executable_exit:
+        return 0.0, executable_exit
+    if side == "LONG":
+        return (executable_exit - entry_price) / entry_price * 100, executable_exit
+    return (entry_price - executable_exit) / entry_price * 100, executable_exit
+
+
+async def _real_executable_change_pct_async(coin: str, entry_price: float, side: str,
+                                            fallback_price: float | None = None) -> tuple[float, float]:
+    ob = await _fresh_orderbook_summary_async(coin, max_age=0.5)
     executable_exit = fallback_price or 0.0
     if ob:
         executable_exit = ob.get("bid", executable_exit) if side == "LONG" else ob.get("ask", executable_exit)
@@ -1008,10 +1151,26 @@ def _mexc_tick_size(symbol: str) -> float:
     return 10 ** (-scale)
 
 
+async def _mexc_tick_size_async(symbol: str) -> float:
+    scale = int((await get_contract_size_async(symbol)).get("priceScale", 4))
+    return 10 ** (-scale)
+
+
 def _mexc_spread_allowed(symbol: str, ob: dict) -> tuple[bool, str]:
     spread_pct = float(ob.get("spread_pct") or 999)
     spread_amount = float(ob.get("spread_amount") or 0)
     tick = _mexc_tick_size(symbol)
+    if spread_pct > MAX_MEXC_TICK_SPREAD_PCT:
+        return False, f"спред {spread_pct:.3f}% > {MAX_MEXC_TICK_SPREAD_PCT}%"
+    if spread_amount > tick + (tick * 1e-6):
+        return False, f"спред {spread_amount:.8f} > tick {tick:.8f}"
+    return True, ""
+
+
+async def _mexc_spread_allowed_async(symbol: str, ob: dict) -> tuple[bool, str]:
+    spread_pct = float(ob.get("spread_pct") or 999)
+    spread_amount = float(ob.get("spread_amount") or 0)
+    tick = await _mexc_tick_size_async(symbol)
     if spread_pct > MAX_MEXC_TICK_SPREAD_PCT:
         return False, f"спред {spread_pct:.3f}% > {MAX_MEXC_TICK_SPREAD_PCT}%"
     if spread_amount > tick + (tick * 1e-6):
@@ -1060,6 +1219,33 @@ def _orderbook_sized_entry(coin: str, side_label: str, requested_vol: float) -> 
 
 def _orderbook_allows_entry(coin: str, side_label: str, vol: float) -> tuple[bool, str, dict | None]:
     ok, _, reason, ob = _orderbook_sized_entry(coin, side_label, vol)
+    return ok, reason, ob
+
+
+async def _orderbook_sized_entry_async(coin: str, side_label: str, requested_vol: float) -> tuple[bool, float, str, dict | None]:
+    ob = await _fresh_orderbook_summary_async(coin)
+    if not ob:
+        return False, 0.0, "стакан недоступний", None
+
+    side_qty_key = "ask_qty_2" if side_label == "LONG" else "bid_qty_2"
+    available = float(ob.get(side_qty_key) or 0)
+    required = requested_vol * ORDERBOOK_MIN_FILL_RATIO
+    if available >= required:
+        return True, requested_vol, "", ob
+
+    symbol = f"{coin}_USDT"
+    contract = await get_contract_size_async(symbol)
+    min_vol = float(contract.get("minVol", 1))
+    vol_scale = int(contract.get("volScale", 0))
+    adjusted_vol = max(0.0, round(available / ORDERBOOK_MIN_FILL_RATIO, vol_scale))
+    if adjusted_vol < min_vol:
+        return False, 0.0, f"стакан {side_qty_key}={available:.4f} < мінімум {min_vol} для входу", ob
+
+    return True, adjusted_vol, f"зменшено vol {requested_vol} -> {adjusted_vol}, бо {side_qty_key}={available:.4f}", ob
+
+
+async def _orderbook_allows_entry_async(coin: str, side_label: str, vol: float) -> tuple[bool, str, dict | None]:
+    ok, _, reason, ob = await _orderbook_sized_entry_async(coin, side_label, vol)
     return ok, reason, ob
 
 
@@ -1250,10 +1436,48 @@ def _sync_pending_real_closes(force: bool = False):
     _pending_real_closes[:] = remaining
 
 
-def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[str], account: dict):
+async def _sync_pending_real_closes_async(force: bool = False):
+    if not _pending_real_closes:
+        return
+
+    now_ts = time.time()
+    ready = [
+        r for r in _pending_real_closes
+        if force or now_ts - r.get("queued_at", now_ts) >= 1.0 or r.get("attempts", 0) > 0
+    ]
+    if not ready:
+        return
+
+    start_ms = int((min((r.get("opened_at") or now_ts) for r in ready) - 300) * 1000)
+    end_ms = int((now_ts + 60) * 1000)
+    try:
+        resp = await get_historical_positions_async(start_time=start_ms, end_time=end_ms, page_size=100)
+        history = _history_positions_list(resp)
+    except Exception as e:
+        print(f"[EXIT] MEXC history sync failed: {e}")
+        history = []
+
+    by_id = {str(item.get("positionId")): item for item in history if item.get("positionId") is not None}
+    remaining = []
+    for record in _pending_real_closes:
+        match = by_id.get(str(record.get("position_id")))
+        if match:
+            await asyncio.to_thread(_save_real_close, record, match)
+            continue
+        record["attempts"] = record.get("attempts", 0) + 1
+        if force or record["attempts"] >= 3:
+            print(f"[EXIT] MEXC history missing {record['coin']} positionId={record.get('position_id')}; saving local PnL fallback")
+            await asyncio.to_thread(_save_real_close, record, None)
+        else:
+            remaining.append(record)
+
+    _pending_real_closes[:] = remaining
+
+
+async def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[str], account: dict):
     global _trade_stats, _position_open_time, _spreads, _daily_trades, _daily_trades_date
     if _fee_kill_triggered:
-        _sync_pending_real_closes()
+        await _sync_pending_real_closes_async()
         return
     now_ts = time.time()
 
@@ -1271,7 +1495,7 @@ def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[str], 
 
     missing_prices = 0
     if REAL_STRATEGY.get("optimizer_enabled", True):
-        _real_refresh_auto_bans(now_ts)
+        await asyncio.to_thread(_real_refresh_auto_bans, now_ts)
     strategy_coins = sorted(coins, key=lambda c: _real_strategy_sort_key(c, mexc, binance))
     pending_open_coins = {p["coin"] for p in _pending_real_opens}
     for coin in strategy_coins:
@@ -1300,7 +1524,7 @@ def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[str], 
             tp_sl_reason = None
             change_pct = 0.0
             if entry_price and entry_price > 0 and side:
-                change_pct, executable_exit = _real_executable_change_pct(coin, entry_price, side, m_price)
+                change_pct, executable_exit = await _real_executable_change_pct_async(coin, entry_price, side, m_price)
                 if change_pct <= -abs(REAL_STRATEGY["stop_against_pct"]):
                     tp_sl_reason = f"stop-against -{abs(REAL_STRATEGY['stop_against_pct']):.4f}% observed {change_pct:.4f}%"
                 elif change_pct <= -abs(REAL_SOFT_STOP_PCT):
@@ -1319,11 +1543,11 @@ def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[str], 
 
             if tp_sl_reason:
                 print(f"[EXIT] {coin}: {tp_sl_reason} | MEXC={m_price} BINANCE={b_price}")
-                _do_close(coin, m_price, b_price, tp_sl_reason)
+                await _do_close_async(coin, m_price, b_price, tp_sl_reason)
             elif conv_ready or stale_ready:
                 reason = "convergence" if conv_ready else f"stale {age:.0f}s"
                 print(f"[EXIT] {coin}: dev={dev_pct:+.4f}% age={age:.0f}s MEXC={m_price} BINANCE={b_price} -> {reason}")
-                _do_close(coin, m_price, b_price, reason)
+                await _do_close_async(coin, m_price, b_price, reason)
 
         threshold = ENTRY_THRESHOLDS.get(_canonical(coin).upper(), DEFAULT_ENTRY_THRESHOLD)
         if b_price and not in_pos:
@@ -1332,11 +1556,11 @@ def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[str], 
             if _trading_coins and coin.upper() not in _trading_coins and _canonical(coin).upper() not in _trading_coins:
                 continue
             sym = f"{coin}_USDT"
-            ob = _fresh_orderbook_summary(coin)
+            ob = await _fresh_orderbook_summary_async(coin)
             if not ob:
                 print(f"[TRADE] SKIP {coin}: стакан недоступний")
                 continue
-            spread_ok, spread_reason = _mexc_spread_allowed(sym, ob)
+            spread_ok, spread_reason = await _mexc_spread_allowed_async(sym, ob)
             if not spread_ok:
                 print(f"[TRADE] SKIP {coin}: {spread_reason}")
                 continue
@@ -1412,9 +1636,16 @@ def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[str], 
                 continue
             _last_signal_time[coin] = now_ts
             base_margin = _calc_dynamic_margin(equity, coin, abs(effective_deviation), threshold, spread_pct, s)
-            score, pair_stats = _real_candidate_score(coin, side_label, abs(effective_deviation), threshold, spread_pct)
+            score, pair_stats = await asyncio.to_thread(
+                _real_candidate_score,
+                coin,
+                side_label,
+                abs(effective_deviation),
+                threshold,
+                spread_pct,
+            )
             margin = _real_adaptive_margin(base_margin, pair_stats, score, equity, s)
-            max_lev = get_max_leverage(sym)
+            max_lev = await get_max_leverage_async(sym)
             if target_leverage and target_leverage > 0:
                 leverage = min(target_leverage, max_lev)
             else:
@@ -1427,7 +1658,7 @@ def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[str], 
             else:
                 position_value = margin * leverage
             vol = calc_volume(sym, position_value, executable_entry)
-            ok_book, sized_vol, book_reason, ob = _orderbook_sized_entry(coin, side_label, vol)
+            ok_book, sized_vol, book_reason, ob = await _orderbook_sized_entry_async(coin, side_label, vol)
             if not ok_book:
                 print(f"[TRADE] SKIP {coin}: {book_reason}")
                 continue
@@ -1439,7 +1670,7 @@ def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[str], 
                 side = 1 if side_label == "LONG" else 3
                 label = side_label
                 position_type = 1 if side == 1 else 2
-                resp = submit_order(sym, side, vol, 0, order_type=5, open_type=2, leverage=leverage)
+                resp = await submit_order_async(sym, side, vol, 0, order_type=5, open_type=2, leverage=leverage)
                 if resp.get("success"):
                     _record_real_order()
                     _pending_real_opens.append({
@@ -1477,7 +1708,7 @@ def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[str], 
     for sym in list(_position_open_time.keys()):
         if sym not in pos_set:
             del _position_open_time[sym]
-    _sync_pending_real_closes()
+    await _sync_pending_real_closes_async()
 
 
 def _do_close(coin: str, price: float, binance_price: float, reason: str):
@@ -1589,6 +1820,98 @@ def _do_close(coin: str, price: float, binance_price: float, reason: str):
         _fast_guard_closing.discard(coin)
 
 
+async def _do_close_async(coin: str, price: float, binance_price: float, reason: str):
+    already_closing = coin in _fast_guard_closing
+    if already_closing and not str(reason).startswith(("fast-stop", "soft-stop", "gram-soft")):
+        return
+    _fast_guard_closing.add(coin)
+    try:
+        raw = await get_open_positions_async()
+        if not (raw.get("success") and raw.get("data")):
+            print(f"[TRADE] CLOSE SKIP {coin} — {reason}: порожня відповідь get_open_positions")
+            return
+        found = False
+        for p in raw["data"]:
+            if p["symbol"].replace("_USDT", "") != coin or float(p.get("holdVol", 0)) <= 0:
+                continue
+            found = True
+            close_side = 4 if p.get("positionType") == 1 else 2
+            side_str = "LONG" if p.get("positionType") == 1 else "SHORT"
+            entry_price = float(p.get("holdAvgPrice", 0))
+            volume = float(p.get("holdVol", 0))
+            if entry_price and volume:
+                cs = (await get_contract_size_async(p["symbol"]))["contractSize"]
+                pnl = volume * cs * (price - entry_price) if side_str == "LONG" else volume * cs * (entry_price - price)
+                pnl_percent = pnl / (volume * cs * entry_price) * 100
+            else:
+                pnl = 0.0
+                pnl_percent = 0.0
+            opened_ts = _position_open_time.get(coin, 0)
+            exit_ob = await get_orderbook_summary_async(p["symbol"])
+            exit_book = _mexc_book_snapshot(exit_ob)
+            exit_binance_bid, exit_binance_ask = _binance_bid_ask(f"{_canonical(coin)}USDT")
+            close_resp = await close_position_async(
+                symbol=p["symbol"],
+                side=close_side,
+                vol=volume,
+                price=0,
+                position_id=p["positionId"],
+                order_type=5,
+                open_type=2,
+            )
+            if close_resp.get("success"):
+                _record_real_order()
+                entry_info = _position_entry.pop(coin, {})
+                exit_binance_ref = binance_price or (exit_binance_bid if side_str == "LONG" else exit_binance_ask)
+                time_held = time.time() - opened_ts if opened_ts else 0
+                _pending_real_closes.append({
+                    "coin": coin,
+                    "symbol": p["symbol"],
+                    "position_id": p.get("positionId"),
+                    "side": side_str,
+                    "entry_price": entry_price,
+                    "exit_price": price,
+                    "volume": volume,
+                    "pnl": pnl,
+                    "pnl_percent": pnl_percent,
+                    "reason": reason,
+                    "opened_at": opened_ts,
+                    "entry_binance": entry_info.get("entry_binance") or 0,
+                    "entry_binance_bid": entry_info.get("entry_binance_bid"),
+                    "entry_binance_ask": entry_info.get("entry_binance_ask"),
+                    "exit_binance": exit_binance_ref,
+                    "entry_fee": entry_info.get("entry_fee") or 0.0,
+                    "exit_fee": 0.0,
+                    "time_held": time_held,
+                    "entry_mexc_bid": entry_info.get("entry_mexc_bid"),
+                    "entry_mexc_ask": entry_info.get("entry_mexc_ask"),
+                    "entry_mexc_bid_qty": entry_info.get("entry_mexc_bid_qty"),
+                    "entry_mexc_ask_qty": entry_info.get("entry_mexc_ask_qty"),
+                    "exit_mexc_bid": exit_book["bid"],
+                    "exit_mexc_ask": exit_book["ask"],
+                    "exit_mexc_bid_qty": exit_book["bid_qty"],
+                    "exit_mexc_ask_qty": exit_book["ask_qty"],
+                    "exit_binance_bid": exit_binance_bid,
+                    "exit_binance_ask": exit_binance_ask,
+                    "intended_exit_price": price,
+                    "intended_exit_bid": exit_book["bid"],
+                    "intended_exit_ask": exit_book["ask"],
+                    "queued_at": time.time(),
+                    "attempts": 0,
+                })
+                print(f"[EXIT] CLOSE {side_str} {coin} | {reason} | PnL={pnl:+.2f}$ held={time_held:.0f}s vol={volume}")
+            else:
+                msg = close_resp.get("msg", close_resp.get("message", "невідома помилка"))
+                print(f"[TRADE] CLOSE FAIL {coin} — {reason} | {msg} | код={close_resp.get('code', '?')}")
+            break
+        if not found:
+            print(f"[TRADE] CLOSE SKIP {coin} — {reason}: позицію не знайдено серед відкритих")
+    except Exception as e:
+        print(f"[TRADE] CLOSE ERROR {coin} — {reason} | exception: {e}")
+    finally:
+        _fast_guard_closing.discard(coin)
+
+
 def _close_all_real_positions():
     try:
         raw = get_open_positions()
@@ -1602,6 +1925,38 @@ def _close_all_real_positions():
             close_side = 4 if p.get("positionType") == 1 else 2
             price = float(p.get("markPrice", 0))
             resp = close_position(
+                symbol=p["symbol"],
+                side=close_side,
+                vol=float(p["holdVol"]),
+                price=0,
+                position_id=p["positionId"],
+                order_type=5,
+                open_type=2,
+            )
+            if resp.get("success"):
+                _record_real_order()
+                closed += 1
+                print(f"[STOP] Закрито {sym} при зупинці")
+            else:
+                print(f"[STOP] Помилка закриття {sym}: {resp.get('msg', resp.get('message', '?'))}")
+        if closed:
+            print(f"[STOP] Всього закрито реальних позицій: {closed}")
+    except Exception as e:
+        print(f"[STOP] Помилка закриття реальних позицій: {e}")
+
+
+async def _close_all_real_positions_async():
+    try:
+        raw = await get_open_positions_async()
+        if not (raw.get("success") and raw.get("data")):
+            return
+        closed = 0
+        for p in raw["data"]:
+            if float(p.get("holdVol", 0)) <= 0:
+                continue
+            sym = p["symbol"].replace("_USDT", "")
+            close_side = 4 if p.get("positionType") == 1 else 2
+            resp = await close_position_async(
                 symbol=p["symbol"],
                 side=close_side,
                 vol=float(p["holdVol"]),
@@ -1657,6 +2012,43 @@ def _fast_position_guard():
         except Exception as e:
             print(f"[FAST] guard error: {e}")
             time.sleep(FAST_GUARD_INTERVAL)
+
+
+async def _fast_position_guard_async():
+    while True:
+        try:
+            if not _trading_enabled or not _position_entry:
+                await asyncio.sleep(FAST_GUARD_INTERVAL)
+                continue
+
+            items = list(_position_entry.items())
+            for coin, entry_info in items:
+                if coin in _fast_guard_closing:
+                    continue
+                entry_price = float(entry_info.get("entry_price") or 0)
+                side = entry_info.get("side")
+                if not entry_price or side not in ("LONG", "SHORT"):
+                    continue
+
+                change_pct, executable_exit = await _real_executable_change_pct_async(coin, entry_price, side)
+                canonical = _canonical(coin).upper()
+                fast_stop = REAL_GRAM_FAST_STOP_PCT if canonical == "GRAM" else REAL_FAST_STOP_PCT
+                reason = None
+                if change_pct <= -abs(fast_stop):
+                    reason = f"fast-stop -{fast_stop:.4f}% observed {change_pct:.4f}%"
+                elif change_pct <= -abs(REAL_SOFT_STOP_PCT):
+                    reason = f"soft-stop -{REAL_SOFT_STOP_PCT:.4f}% observed {change_pct:.4f}%"
+                elif canonical == "GRAM" and change_pct <= -abs(REAL_GRAM_STALE_SOFT_STOP_PCT):
+                    reason = f"gram-soft -{REAL_GRAM_STALE_SOFT_STOP_PCT:.4f}% observed {change_pct:.4f}%"
+
+                if reason:
+                    print(f"[FAST] CLOSE {coin}: {reason} executable={executable_exit}")
+                    b_price = _binance_ws_prices.get(f"{_canonical(coin)}USDT") or 0
+                    await _do_close_async(coin, executable_exit, b_price, reason)
+            await asyncio.sleep(FAST_GUARD_INTERVAL)
+        except Exception as e:
+            print(f"[FAST] guard error: {e}")
+            await asyncio.sleep(FAST_GUARD_INTERVAL)
 
 
 def _close_all_paper_positions(account: PaperAccount | None = None, reason="bot stopped", label="PAPER"):
@@ -2249,8 +2641,9 @@ def paper3_run_trading(mexc_prices, binance_prices, coins):
     _paper3_daily_trades_date = state["date"]
 
 
-def update_cache():
+async def update_cache_async():
     global _cache
+    return await update_cache_async_v2()
     coins = []
     _coins_loaded = False
     _last_coin_refresh = 0.0
@@ -2262,7 +2655,7 @@ def update_cache():
 
             if not _coins_loaded or t0 - _last_coin_refresh > COIN_REFRESH_INTERVAL:
                 try:
-                    coins = load_coins()
+                    coins = await load_coins_async()
                     _coins_loaded = True
                     _last_coin_refresh = t0
                     print(f"[CACHE] Завантажено {len(coins)} 0-комісійних монет")
@@ -2500,13 +2893,203 @@ def update_cache():
             time.sleep(POLL_INTERVAL)
 
 
-app = FastAPI(title="CryptoBot v2.0")
+async def update_cache_async_v2():
+    global _cache
+    coins: list[str] = []
+    coins_loaded = False
+    last_coin_refresh = 0.0
+    coin_refresh_interval = 86400
+
+    while True:
+        try:
+            t0 = time.time()
+            if not coins_loaded or t0 - last_coin_refresh > coin_refresh_interval:
+                coins = await load_coins_async()
+                coins_loaded = True
+                last_coin_refresh = t0
+                print(f"[CACHE] Завантажено {len(coins)} 0-комісійних монет")
+
+            active_coins = _filtered_market_coins(coins)
+            _market_ws_set_symbols(active_coins)
+            mexc_prices, binance_prices, account_raw, raw_positions = await asyncio.gather(
+                fetch_mexc_prices_async(active_coins),
+                fetch_binance_prices_dashboard_async(active_coins),
+                get_account_asset_async(),
+                get_open_positions_async(),
+            )
+
+            account = {"equity": 0, "balance": 0, "available": 0, "day_pnl": 0}
+            if account_raw and account_raw.get("success"):
+                d = account_raw["data"]
+                account = {
+                    "equity": float(d.get("equity", 0)),
+                    "balance": float(d.get("cashBalance", 0)),
+                    "available": float(d.get("availableBalance", 0)),
+                    "day_pnl": float(d.get("unrealized", 0)),
+                }
+
+            positions_data = []
+            total_pnl = 0.0
+            pos_set: set[str] = set()
+            if raw_positions and raw_positions.get("success") and raw_positions.get("data"):
+                for p in raw_positions["data"]:
+                    if float(p.get("holdVol", 0)) <= 0:
+                        continue
+                    sym = p["symbol"].replace("_USDT", "")
+                    entry = float(p.get("holdAvgPrice", 0))
+                    cur = mexc_prices.get(sym, 0) or float(p.get("markPrice", 0))
+                    side = "LONG" if p.get("positionType") == 1 else "SHORT"
+                    pnl_pct = ((cur - entry) / entry * 100) if side == "LONG" else ((entry - cur) / entry * 100)
+                    pnl_usd = float(p.get("unrealized", 0))
+                    total_pnl += pnl_usd
+                    if sym not in _position_open_time:
+                        open_ts = float(p.get("openTime", 0)) / 1000
+                        _position_open_time[sym] = open_ts if open_ts > 0 else time.time()
+                    ot = _position_open_time.get(sym, 0)
+                    if sym not in _position_entry:
+                        _position_entry[sym] = {
+                            "entry_price": entry,
+                            "entry_binance": binance_prices.get(f"{_canonical(sym)}USDT"),
+                            "opened_at": ot or time.time(),
+                            "side": side,
+                            "entry_fee": 0.0,
+                        }
+                    pos_set.add(sym)
+                    positions_data.append({
+                        "symbol": sym,
+                        "side": side,
+                        "status": "open",
+                        "entry_price": entry,
+                        "current_price": cur,
+                        "pnl": round(pnl_usd, 2),
+                        "pnl_percent": round(pnl_pct, 2),
+                        "open_time": datetime.fromtimestamp(ot).strftime("%Y-%m-%d %H:%M:%S") if ot else "",
+                        "age": round(time.time() - ot) if ot else 0,
+                        "volume": float(p.get("holdVol", 0)),
+                    })
+            _sync_pending_real_opens(raw_positions, pos_set)
+
+            now_ts = time.time()
+            coins_data = []
+            spread_priority: list[str] = []
+            selected_real = {_canonical(c).upper() for c in _trading_coins}
+            for coin in active_coins:
+                b = binance_prices.get(f"{_canonical(coin)}USDT")
+                m = mexc_prices.get(coin)
+                if b and m:
+                    dev_val = (b - m) / m * 100
+                    deviation = round(dev_val, 3)
+                    in_pos = coin in pos_set
+                    if abs(dev_val) >= 0.05 or in_pos or _canonical(coin).upper() in selected_real:
+                        spread_priority.append(coin)
+                    _price_history.setdefault(coin, deque(maxlen=MAX_HISTORY)).append({
+                        "ts": now_ts,
+                        "binance": b,
+                        "mexc": m,
+                        "deviation": deviation,
+                    })
+                else:
+                    deviation = 0
+                    in_pos = coin in pos_set
+                ob = _spreads.get(coin)
+                coins_data.append({
+                    "symbol": _canonical(coin),
+                    "binance": round(b, 4) if b else None,
+                    "mexc": round(m, 4) if m else None,
+                    "deviation": deviation,
+                    "in_position": in_pos,
+                    "bid": ob["bid"] if ob else None,
+                    "ask": ob["ask"] if ob else None,
+                    "spread_pct": ob["spread_pct"] if ob else None,
+                    "spread_amount": ob["spread_amount"] if ob else None,
+                    "bid_qty": ob["bid_qty"] if ob else None,
+                    "ask_qty": ob["ask_qty"] if ob else None,
+                })
+
+            global _spread_cycle
+            _spread_cycle += 1
+            spread_budget = 20
+            if len(spread_priority) < spread_budget and active_coins:
+                n = len(active_coins)
+                start = (_spread_cycle * spread_budget) % n
+                for i in range(spread_budget - len(spread_priority)):
+                    c = active_coins[(start + i) % n]
+                    if c not in spread_priority:
+                        spread_priority.append(c)
+            spread_priority = [
+                c for c in dict.fromkeys(spread_priority)
+                if now_ts - _spread_updated_at.get(c, 0) >= SPREAD_REFRESH_INTERVAL
+            ][:spread_budget]
+            if spread_priority:
+                spread_results = await asyncio.gather(
+                    *(get_orderbook_summary_async(f"{c}_USDT") for c in spread_priority),
+                    return_exceptions=True,
+                )
+                for coin, ob in zip(spread_priority, spread_results):
+                    if isinstance(ob, Exception) or ob is None:
+                        continue
+                    _spreads[coin] = ob
+                    _spread_updated_at[coin] = time.time()
+
+            if _trading_enabled:
+                await run_trading(mexc_prices, binance_prices, active_coins, pos_set, account)
+            if _paper_enabled:
+                await asyncio.to_thread(paper_run_trading, mexc_prices, binance_prices, active_coins)
+            if _paper2_enabled:
+                await asyncio.to_thread(paper2_run_trading, mexc_prices, binance_prices, active_coins)
+            if _paper3_enabled:
+                await asyncio.to_thread(paper3_run_trading, mexc_prices, binance_prices, active_coins)
+
+            bot_running = _trading_enabled
+            _cache = {
+                "bot_status": "running" if bot_running else "stopped",
+                "trading": _trading_enabled,
+                "account": account,
+                "positions": positions_data,
+                "total_pnl": round(total_pnl, 2),
+                "total_trades": _trade_stats["total"],
+                "wins": _trade_stats["wins"],
+                "losses": _trade_stats["losses"],
+                "coins": coins_data,
+                "mexc_prices": mexc_prices,
+                "trading_coins": _trading_coins,
+                "paper2_trading_coins": _paper2_trading_coins,
+                "paper3_trading_coins": _paper3_trading_coins,
+                "daily_trades": _daily_trades,
+                "session_orders": _session_order_count,
+                "orders_last_hour": _active_hourly_order_count(),
+                "settings": _settings,
+                "real_strategy": {
+                    "settings": REAL_STRATEGY,
+                    "use_paper2_preset": bool(_settings.get("use_paper2_preset_for_real")),
+                    "effective_settings": _real_effective_settings(),
+                    "auto_bans": [
+                        {
+                            "pair": key,
+                            "reason": ban.get("reason", ""),
+                            "minutes_left": round(max(0, ban.get("until", 0) - time.time()) / 60, 1),
+                        }
+                        for key, ban in sorted(_real_auto_bans.items())
+                    ],
+                },
+                "fee_kill": {"triggered": _fee_kill_triggered, "reason": _fee_kill_reason},
+                "updated_at": datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
+                "paper": _paper_cache_payload(_paper_account, _paper_enabled, _paper_settings, mexc_prices),
+                "paper2": _paper_cache_payload(_paper2_account, _paper2_enabled, PAPER2_SETTINGS, mexc_prices),
+                "paper3": _paper_cache_payload(_paper3_account, _paper3_enabled, PAPER3_SETTINGS, mexc_prices),
+            }
+
+            elapsed = time.time() - t0
+            await asyncio.sleep(max(0.1, POLL_INTERVAL - elapsed))
+        except Exception as e:
+            print(f"[CACHE] {e}")
+            await asyncio.sleep(POLL_INTERVAL)
+
 
 _HERE = Path(__file__).parent
 _LIVE_HTML = (_HERE / "templates" / "live_dashboard.html").read_text(encoding="utf-8")
 
 
-@app.on_event("shutdown")
 def shutdown_cleanup():
     if _paper_account.open_positions:
         _close_all_paper_positions(_paper_account, "app shutdown", "PAPER")
@@ -2520,25 +3103,40 @@ def shutdown_cleanup():
     print("[DASHBOARD] Paper позиції закрито при вимкненні")
 
 
-@app.on_event("startup")
-def start_updater():
+async def start_updater():
     global _updater_thread, _fast_guard_thread
     if is_auth_configured():
         print(f"[DASHBOARD] WEB_TOKEN знайдено, авторизація через MEXC web token")
     else:
         print(f"[DASHBOARD] УВАГА: WEB_TOKEN не знайдено! Торгівля недоступна. Онови .env")
     try:
-        db.init_db()
+        await db.init_db_async()
     except Exception as e:
         print(f"[DB] Не вдалось під'єднатись до PostgreSQL: {e}. Історія угод недоступна.")
-    if _updater_thread and _updater_thread.is_alive():
+    if _updater_thread and not _updater_thread.done():
         pass
     else:
-        _updater_thread = threading.Thread(target=update_cache, daemon=True, name="cache-updater")
-        _updater_thread.start()
-    if not (_fast_guard_thread and _fast_guard_thread.is_alive()):
-        _fast_guard_thread = threading.Thread(target=_fast_position_guard, daemon=True, name="fast-position-guard")
-        _fast_guard_thread.start()
+        _updater_thread = asyncio.create_task(update_cache_async_v2(), name="cache-updater")
+    if not (_fast_guard_thread and not _fast_guard_thread.done()):
+        _fast_guard_thread = asyncio.create_task(_fast_position_guard_async(), name="fast-position-guard")
+
+
+@asynccontextmanager
+async def lifespan(app_: FastAPI):
+    global _updater_thread, _fast_guard_thread
+    await start_updater()
+    try:
+        yield
+    finally:
+        tasks = [t for t in (_updater_thread, _fast_guard_thread) if t and not t.done()]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        shutdown_cleanup()
+
+
+app = FastAPI(title="CryptoBot v2.0", lifespan=lifespan)
 
 
 @app.get("/")
@@ -2563,7 +3161,7 @@ async def emergency_stop():
     _leverage_setup_done = False
     _cache["trading"] = False
     _cache["bot_status"] = "stopped"
-    _close_all_real_positions()
+    await _close_all_real_positions_async()
     return JSONResponse({"success": True, "message": "Торгівлю зупинено, всі позиції закрито"})
 
 
@@ -2576,7 +3174,7 @@ async def trading_start():
         print("[DASHBOARD] Торгівлю не запущено — WEB_TOKEN не налаштовано")
         return JSONResponse({"success": False, "error": "WEB_TOKEN не налаштований. Перевір .env"})
     # Встановлюємо плече у фоні — не блокуємо відповідь
-    threading.Thread(target=_bg_setup_leverage, daemon=True).start()
+    asyncio.create_task(_bg_setup_leverage_async())
     _reset_order_budget()
     _trading_enabled = True
     _cache["trading"] = True
@@ -2592,7 +3190,7 @@ async def trading_stop():
     _leverage_setup_done = False
     _cache["trading"] = False
     _cache["bot_status"] = "stopped"
-    _close_all_real_positions()
+    await _close_all_real_positions_async()
     print("[DASHBOARD] Торгівлю зупинено з дашборду")
     return JSONResponse({"success": True, "message": "Торгівлю зупинено, всі позиції закрито"})
 
@@ -2647,7 +3245,7 @@ async def api_close_position(req: Request):
     if not symbol:
         return JSONResponse({"success": False, "error": "symbol required"})
     try:
-        pos_list = get_open_positions()
+        pos_list = await get_open_positions_async()
         if not pos_list.get("success"):
             print(f"[DASHBOARD] Ручне закриття {symbol} — помилка отримання позицій: {pos_list.get('msg', pos_list.get('message', 'невідомо'))}")
             return JSONResponse({"success": False, "error": "Cannot fetch positions"})
@@ -2655,7 +3253,7 @@ async def api_close_position(req: Request):
             sym = p["symbol"].replace("_USDT", "")
             if sym == symbol and float(p.get("holdVol", 0)) > 0:
                 close_side = 4 if p.get("positionType") == 1 else 2
-                close_resp = close_position(
+                close_resp = await close_position_async(
                     symbol=p["symbol"],
                     side=close_side,
                     vol=float(p["holdVol"]),
@@ -2680,7 +3278,7 @@ async def api_close_position(req: Request):
 
 @app.get("/api/trade_history")
 async def api_trade_history(limit: int = 100):
-    trades = db.get_trade_history(limit=min(limit, 500))
+    trades = await db.get_trade_history_async(limit=min(limit, 500))
     return JSONResponse(trades)
 
 
@@ -2920,26 +3518,26 @@ async def paper3_trades_csv():
 
 @app.get("/api/paper2/history")
 async def api_paper2_history(limit: int = 500):
-    trades = db.get_paper2_trade_history(limit=min(limit, 5000))
+    trades = await db.get_paper2_trade_history_async(limit=min(limit, 5000))
     return JSONResponse({"trades": trades})
 
 
 @app.get("/api/paper3/history")
 async def api_paper3_history(limit: int = 500):
-    trades = db.get_paper3_trade_history(limit=min(limit, 5000))
+    trades = await db.get_paper3_trade_history_async(limit=min(limit, 5000))
     return JSONResponse({"trades": trades})
 
 
 @app.get("/api/paper/db_history")
 async def api_paper_db_history(limit: int = 500):
-    trades = db.get_paper_trade_history(limit=min(limit, 5000))
+    trades = await db.get_paper_trade_history_async(limit=min(limit, 5000))
     return JSONResponse({"trades": trades})
 
 
 @app.get("/api/trades/csv")
 async def real_trades_csv():
     import csv, io
-    trades = db.get_trade_history(limit=10000)
+    trades = await db.get_trade_history_async(limit=10000)
     output = io.StringIO()
     w = csv.writer(output)
     w.writerow(_real_trade_csv_columns())

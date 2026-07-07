@@ -1,12 +1,18 @@
 import os
+import asyncio
 import time
-import requests
+import functools
 from datetime import datetime
 from dotenv import load_dotenv
 
 from api.coins import COINS, binance_symbol, mexc_symbol
-from api.mexc import get_ticker as mexc_get_ticker
+from api.mexc import get_ticker as mexc_get_ticker, get_ticker_async as mexc_get_ticker_async
 from bot.paper_trading import PaperAccount, MARGIN_PER_TRADE, LEVERAGE, INITIAL_BALANCE
+from exchange.binance import fetch_prices_async as fetch_binance_prices_async
+from utils.logging_config import get_logger, log_print
+
+logger = get_logger(__name__)
+print = functools.partial(log_print, logger)
 
 load_dotenv()
 
@@ -27,12 +33,11 @@ _prev_prices: dict[str, dict] = {}
 
 
 def fetch_binance_prices() -> dict:
-    symbols = [binance_symbol(c) for c in COINS]
-    joined = ",".join(symbols)
-    r = requests.get(f"{BINANCE_API}/fapi/v1/ticker/price",
-                     params={"symbols": f"[{joined}]"})
-    r.raise_for_status()
-    return {item["symbol"]: float(item["price"]) for item in r.json()}
+    return asyncio.run(fetch_binance_prices_async([c for c in COINS]))
+
+
+async def fetch_binance_prices_async_for_coins() -> dict:
+    return await fetch_binance_prices_async([c for c in COINS])
 
 
 def fetch_mexc_prices() -> dict:
@@ -44,6 +49,18 @@ def fetch_mexc_prices() -> dict:
         except Exception:
             pass
     return result
+
+
+async def fetch_mexc_prices_async_for_coins() -> dict:
+    async def _fetch_one(coin):
+        try:
+            ticker = await mexc_get_ticker_async(mexc_symbol(coin))
+            return coin, float(ticker["data"]["lastPrice"])
+        except Exception:
+            return coin, None
+
+    pairs = await asyncio.gather(*(_fetch_one(coin) for coin in COINS))
+    return {coin: price for coin, price in pairs if price is not None}
 
 
 def render_dashboard(mexc_prices: dict, binance_prices: dict):
@@ -141,22 +158,28 @@ def check_and_open_positions(mexc_prices: dict, binance_prices: dict):
 
 
 def run():
+    asyncio.run(run_async())
+
+
+async def run_async():
     print(f"{'='*70}")
-    print(f"  PAPER TRADING BOT")
+    print("  PAPER TRADING BOT")
     print(f"  Starting balance: ${INITIAL_BALANCE}")
     print(f"  Margin per trade: ${MARGIN_PER_TRADE}")
     print(f"  Leverage: {LEVERAGE}x")
-    print(f"  Thresholds: GRAM/ASTER=0.03% TAO=0.08% BCH=0.07% other=0.1%")
+    print("  Thresholds: GRAM/ASTER=0.03% TAO=0.08% BCH=0.07% other=0.1%")
     print(f"  Close threshold: {CLOSE_THRESHOLD*100}%")
     print(f"  Coins: {len(COINS)}")
     print(f"{'='*70}")
     print("  Starting in 3 seconds...")
-    time.sleep(3)
+    await asyncio.sleep(3)
 
     while True:
         try:
-            binance_prices = fetch_binance_prices()
-            mexc_prices = fetch_mexc_prices()
+            binance_prices, mexc_prices = await asyncio.gather(
+                fetch_binance_prices_async_for_coins(),
+                fetch_mexc_prices_async_for_coins(),
+            )
 
             account.update_prices(mexc_prices)
             account.close_stale_positions(mexc_prices)
@@ -165,7 +188,7 @@ def run():
             check_and_open_positions(mexc_prices, binance_prices)
 
             render_dashboard(mexc_prices, binance_prices)
-            time.sleep(POLL_INTERVAL)
+            await asyncio.sleep(POLL_INTERVAL)
 
         except KeyboardInterrupt:
             print("\n[STOP] Bot stopped")
@@ -173,7 +196,7 @@ def run():
             break
         except Exception as e:
             print(f"[ERROR] {e}")
-            time.sleep(POLL_INTERVAL)
+            await asyncio.sleep(POLL_INTERVAL)
 
 
 if __name__ == "__main__":

@@ -1,14 +1,21 @@
-import json
+import asyncio
 import hashlib
 import os
 import time
 from pathlib import Path
 from urllib.parse import urlencode
 
+import aiohttp
 import httpx
 from dotenv import load_dotenv
 
+from utils import json_compat as json
+from utils.cache import cache
+from utils.logging_config import get_logger
+
 load_dotenv(Path(__file__).parent.parent / ".env")
+
+logger = get_logger(__name__)
 
 WEB_TOKEN = (
     os.getenv("WEB_TOKEN")
@@ -24,7 +31,17 @@ MEXC_DEMO = os.getenv("MEXC_DEMO", "false").lower() == "true"
 _PUBLIC_HOST = "contract.mexc.com"
 _PRIVATE_HOST = "contract.mexc.com"
 _contract_sizes: dict[str, dict] = {}
-_client = httpx.Client(timeout=10)
+_async_session: aiohttp.ClientSession | None = None
+
+
+def _make_sync_client() -> httpx.Client:
+    try:
+        return httpx.Client(timeout=10, http2=True)
+    except ImportError:
+        return httpx.Client(timeout=10)
+
+
+_client = _make_sync_client()
 
 _BASE_HEADERS = {
     "accept": "*/*",
@@ -36,6 +53,22 @@ _BASE_HEADERS = {
 
 class MexcAuthError(RuntimeError):
     pass
+
+
+async def _get_session() -> aiohttp.ClientSession:
+    global _async_session
+    if _async_session is None or _async_session.closed:
+        timeout = aiohttp.ClientTimeout(total=10)
+        connector = aiohttp.TCPConnector(ttl_dns_cache=300, limit=200, enable_cleanup_closed=True)
+        _async_session = aiohttp.ClientSession(timeout=timeout, connector=connector)
+    return _async_session
+
+
+async def close_async_client() -> None:
+    global _async_session
+    if _async_session is not None and not _async_session.closed:
+        await _async_session.close()
+    _async_session = None
 
 
 def _json_response(resp, raw: str):
@@ -63,8 +96,30 @@ def _request(host: str, method: str, path: str, params: dict | None = None,
     return _json_response(resp, resp.text)
 
 
+async def _request_async(host: str, method: str, path: str, params: dict | None = None,
+                         data: dict | None = None, headers: dict | None = None,
+                         timeout: int = 10):
+    qs = f"?{urlencode(params)}" if params else ""
+    body = None if data is None else json.dumps(data, separators=(",", ":"))
+    req_headers = dict(_BASE_HEADERS)
+    if headers:
+        req_headers.update(headers)
+    if body is not None:
+        req_headers["content-length"] = str(len(body.encode()))
+
+    session = await _get_session()
+    url = f"https://{host}/api/v1{path}{qs}"
+    async with session.request(method, url, data=body, headers=req_headers, timeout=timeout) as resp:
+        raw = await resp.text()
+        return _json_response(resp, raw)
+
+
 def _public_get(path: str, params: dict | None = None, timeout: int = 10):
     return _request(_PUBLIC_HOST, "GET", path, params=params, timeout=timeout)
+
+
+async def _public_get_async(path: str, params: dict | None = None, timeout: int = 10):
+    return await _request_async(_PUBLIC_HOST, "GET", path, params=params, timeout=timeout)
 
 
 def _private_headers() -> dict:
@@ -94,9 +149,32 @@ def _private_get(path: str, params: dict | None = None, timeout: int = 10):
     )
 
 
+async def _private_get_async(path: str, params: dict | None = None, timeout: int = 10):
+    return await _request_async(
+        _PRIVATE_HOST,
+        "GET",
+        path,
+        params=params,
+        headers=_private_headers(),
+        timeout=timeout,
+    )
+
+
 def _private_post(path: str, data: dict | None = None, timeout: int = 10):
     payload = data or {}
     return _request(
+        _PRIVATE_HOST,
+        "POST",
+        path,
+        data=payload,
+        headers=_private_post_headers(payload),
+        timeout=timeout,
+    )
+
+
+async def _private_post_async(path: str, data: dict | None = None, timeout: int = 10):
+    payload = data or {}
+    return await _request_async(
         _PRIVATE_HOST,
         "POST",
         path,
@@ -118,6 +196,15 @@ def get_ticker(symbol: str):
     return _public_get("/contract/ticker", {"symbol": symbol})
 
 
+async def get_ticker_async(symbol: str):
+    key = f"mexc:ticker:{symbol}"
+    return await cache.get_or_set(
+        key,
+        ttl=float(os.getenv("TICKER_CACHE_TTL", "0.25")),
+        loader=lambda: _public_get_async("/contract/ticker", {"symbol": symbol}),
+    )
+
+
 def get_all_tickers() -> dict[str, float]:
     raw = _public_get("/contract/ticker")
     result = {}
@@ -136,18 +223,62 @@ def get_all_tickers() -> dict[str, float]:
     return result
 
 
+async def get_all_tickers_async() -> dict[str, float]:
+    async def _load():
+        raw = await _public_get_async("/contract/ticker")
+        result = {}
+        items = raw.get("data")
+        if isinstance(items, dict):
+            items = [items]
+        if isinstance(items, list):
+            for item in items:
+                sym = item.get("symbol", "").replace("_USDT", "")
+                if not sym:
+                    continue
+                try:
+                    result[sym] = float(item["lastPrice"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+        return result
+
+    return await cache.get_or_set(
+        "mexc:all_tickers",
+        ttl=float(os.getenv("TICKER_CACHE_TTL", "0.25")),
+        loader=_load,
+    )
+
+
 def get_contract_info(symbol: str | None = None):
     params = {"symbol": symbol} if symbol else {}
     return _public_get("/contract/detail", params)
+
+
+async def get_contract_info_async(symbol: str | None = None):
+    params = {"symbol": symbol} if symbol else {}
+    key = f"mexc:contract_info:{symbol or 'all'}"
+    return await cache.get_or_set(
+        key,
+        ttl=float(os.getenv("CONTRACT_CACHE_TTL", "300")),
+        loader=lambda: _public_get_async("/contract/detail", params),
+    )
 
 
 def get_account_asset(currency: str = "USDT"):
     return _private_get(f"/private/account/asset/{currency}")
 
 
+async def get_account_asset_async(currency: str = "USDT"):
+    return await _private_get_async(f"/private/account/asset/{currency}")
+
+
 def get_open_positions(symbol: str | None = None):
     params = {"symbol": symbol} if symbol else {}
     return _private_get("/private/position/open_positions", params)
+
+
+async def get_open_positions_async(symbol: str | None = None):
+    params = {"symbol": symbol} if symbol else {}
+    return await _private_get_async("/private/position/open_positions", params)
 
 
 def get_historical_positions(symbol: str | None = None,
@@ -165,8 +296,27 @@ def get_historical_positions(symbol: str | None = None,
     return _private_get("/private/position/list/history_positions", params)
 
 
+async def get_historical_positions_async(symbol: str | None = None,
+                                         start_time: int | None = None,
+                                         end_time: int | None = None,
+                                         page_num: int = 1,
+                                         page_size: int = 100):
+    params = {"page_num": page_num, "page_size": page_size}
+    if symbol:
+        params["symbol"] = symbol
+    if start_time:
+        params["start_time"] = start_time
+    if end_time:
+        params["end_time"] = end_time
+    return await _private_get_async("/private/position/list/history_positions", params)
+
+
 def get_order_info(order_id: str | int):
     return _private_get(f"/private/order/get/{order_id}")
+
+
+async def get_order_info_async(order_id: str | int):
+    return await _private_get_async(f"/private/order/get/{order_id}")
 
 
 def submit_order(symbol: str, side: int, vol: float, price: float,
@@ -193,6 +343,31 @@ def submit_order(symbol: str, side: int, vol: float, price: float,
     return _private_post("/private/order/submit", data)
 
 
+async def submit_order_async(symbol: str, side: int, vol: float, price: float,
+                             order_type: int = 5, open_type: int = 2,
+                             leverage: int | None = None, external_oid: str | None = None,
+                             stop_loss_price: float | None = None,
+                             take_profit_price: float | None = None):
+    data = {
+        "symbol": symbol,
+        "price": price,
+        "vol": vol,
+        "side": side,
+        "type": order_type,
+        "openType": open_type,
+    }
+    if leverage:
+        data["leverage"] = leverage
+    if stop_loss_price:
+        data["stopLossPrice"] = stop_loss_price
+    if take_profit_price:
+        data["takeProfitPrice"] = take_profit_price
+    if external_oid:
+        data["externalOid"] = external_oid
+    logger.info("submit order %s side=%s vol=%s price=%s", symbol, side, vol, price)
+    return await _private_post_async("/private/order/submit", data)
+
+
 def close_position(symbol: str, side: int, vol: float, price: float,
                    position_id: int | None = None, order_type: int = 5,
                    open_type: int = 2):
@@ -209,6 +384,23 @@ def close_position(symbol: str, side: int, vol: float, price: float,
     return _private_post("/private/order/submit", data)
 
 
+async def close_position_async(symbol: str, side: int, vol: float, price: float,
+                               position_id: int | None = None, order_type: int = 5,
+                               open_type: int = 2):
+    data = {
+        "symbol": symbol,
+        "side": side,
+        "vol": vol,
+        "price": price,
+        "type": order_type,
+        "openType": open_type,
+    }
+    if position_id:
+        data["positionId"] = position_id
+    logger.info("close position %s side=%s vol=%s price=%s", symbol, side, vol, price)
+    return await _private_post_async("/private/order/submit", data)
+
+
 def set_leverage(symbol: str, leverage: int, open_type: int = 2,
                  position_type: int = 1):
     data = {
@@ -220,13 +412,50 @@ def set_leverage(symbol: str, leverage: int, open_type: int = 2,
     return _private_post("/private/position/change_leverage", data)
 
 
+async def set_leverage_async(symbol: str, leverage: int, open_type: int = 2,
+                             position_type: int = 1):
+    data = {
+        "symbol": symbol,
+        "leverage": leverage,
+        "openType": open_type,
+        "positionType": position_type,
+    }
+    return await _private_post_async("/private/position/change_leverage", data)
+
+
 def cancel_all_orders(symbol: str | None = None):
     data = {"symbol": symbol} if symbol else {}
     return _private_post("/private/order/cancel_all", data)
 
 
+async def cancel_all_orders_async(symbol: str | None = None):
+    data = {"symbol": symbol} if symbol else {}
+    return await _private_post_async("/private/order/cancel_all", data)
+
+
 def load_contract_sizes():
     info = get_contract_info()
+    items = info.get("data") or []
+    if isinstance(items, dict):
+        items = [items]
+    for c in items:
+        try:
+            _contract_sizes[c["symbol"]] = {
+                "contractSize": float(c["contractSize"]),
+                "minVol": float(c.get("minVol", 1)),
+                "volScale": int(c.get("volScale", 0)),
+                "priceScale": int(c.get("priceScale", 2)),
+                "takerFeeRate": float(c.get("takerFeeRate", 0.0006)),
+                "makerFeeRate": float(c.get("makerFeeRate", 0.0002)),
+                "quoteCurrency": c.get("quoteCurrency", "USDT"),
+                "maxLeverage": int(c.get("maxLeverage", 50)),
+            }
+        except (KeyError, TypeError, ValueError):
+            continue
+
+
+async def load_contract_sizes_async():
+    info = await get_contract_info_async()
     items = info.get("data") or []
     if isinstance(items, dict):
         items = [items]
@@ -255,8 +484,21 @@ def get_contract_size(symbol: str) -> dict:
     )
 
 
+async def get_contract_size_async(symbol: str) -> dict:
+    if not _contract_sizes:
+        await load_contract_sizes_async()
+    return _contract_sizes.get(
+        symbol,
+        {"contractSize": 1, "minVol": 1, "volScale": 0, "maxLeverage": 50},
+    )
+
+
 def get_max_leverage(symbol: str) -> int:
     return get_contract_size(symbol).get("maxLeverage", 50)
+
+
+async def get_max_leverage_async(symbol: str) -> int:
+    return (await get_contract_size_async(symbol)).get("maxLeverage", 50)
 
 
 def calc_volume(symbol: str, usdt_amount: float, current_price: float) -> float:
@@ -273,6 +515,15 @@ def get_all_contracts():
 
 def get_depth(symbol: str, limit: int = 5):
     return _public_get(f"/contract/depth/{symbol}", {"limit": limit})
+
+
+async def get_depth_async(symbol: str, limit: int = 5):
+    key = f"mexc:depth:{symbol}:{limit}"
+    return await cache.get_or_set(
+        key,
+        ttl=float(os.getenv("ORDERBOOK_CACHE_TTL", "0.2")),
+        loader=lambda: _public_get_async(f"/contract/depth/{symbol}", {"limit": limit}),
+    )
 
 
 def get_orderbook_summary(symbol: str) -> dict | None:
@@ -318,9 +569,62 @@ def get_orderbook_summary(symbol: str) -> dict | None:
         return None
 
 
+async def get_orderbook_summary_async(symbol: str) -> dict | None:
+    try:
+        depth = await get_depth_async(symbol, limit=10)
+        data = depth.get("data", depth)
+        asks = data.get("asks", [])
+        bids = data.get("bids", [])
+        if not asks or not bids:
+            return None
+
+        def _level_price(level) -> float:
+            if isinstance(level, dict):
+                return float(level.get("price") or level.get("p") or level.get("0"))
+            return float(level[0])
+
+        def _level_qty(level) -> float:
+            if isinstance(level, dict):
+                return float(level.get("vol") or level.get("quantity") or level.get("qty") or level.get("v") or level.get("1"))
+            return float(level[1])
+
+        best_ask = _level_price(asks[0])
+        best_bid = _level_price(bids[0])
+        if best_bid <= 0:
+            return None
+        spread_amount = best_ask - best_bid
+        spread_pct = round(spread_amount / best_bid * 100, 3)
+        ask_qty_2 = sum(_level_qty(a) for a in asks[:2])
+        bid_qty_2 = sum(_level_qty(b) for b in bids[:2])
+        ask_qty = sum(_level_qty(a) for a in asks[:5])
+        bid_qty = sum(_level_qty(b) for b in bids[:5])
+        return {
+            "bid": best_bid,
+            "ask": best_ask,
+            "spread_amount": round(spread_amount, 8),
+            "spread_pct": spread_pct,
+            "bid_qty_2": round(bid_qty_2, 4),
+            "ask_qty_2": round(ask_qty_2, 4),
+            "bid_qty": round(bid_qty, 4),
+            "ask_qty": round(ask_qty, 4),
+        }
+    except Exception as exc:
+        logger.debug("orderbook summary failed for %s: %s", symbol, exc)
+        return None
+
+
 def get_zero_fee_symbols():
     contracts = get_all_contracts()
     return [
         sym for sym, info in contracts.items()
+        if info["takerFeeRate"] == 0.0 and sym.endswith("_USDT")
+    ]
+
+
+async def get_zero_fee_symbols_async():
+    if not _contract_sizes:
+        await load_contract_sizes_async()
+    return [
+        sym for sym, info in _contract_sizes.items()
         if info["takerFeeRate"] == 0.0 and sym.endswith("_USDT")
     ]

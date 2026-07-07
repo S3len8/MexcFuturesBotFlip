@@ -1,10 +1,16 @@
 import os
+import asyncio
 import time
-import requests
+import functools
 from pathlib import Path
 from datetime import datetime
 
-from api.mexc import get_ticker, get_zero_fee_symbols, MEXC_DEMO
+from api.mexc import get_ticker, get_ticker_async, get_zero_fee_symbols, get_zero_fee_symbols_async, MEXC_DEMO
+from exchange.binance import fetch_prices_async as fetch_binance_prices_async
+from utils.logging_config import get_logger, log_print
+
+logger = get_logger(__name__)
+print = functools.partial(log_print, logger)
 
 BINANCE_API = "https://fapi.binance.com"
 POLL_INTERVAL = 1.5
@@ -36,12 +42,14 @@ def load_coins():
     return [c for c in all_coins if is_crypto(c)]
 
 
+async def load_coins_async():
+    raw = await get_zero_fee_symbols_async()
+    all_coins = sorted([s.replace("_USDT", "") for s in raw], key=lambda x: x)
+    return [c for c in all_coins if is_crypto(c)]
+
+
 def fetch_binance_prices(symbols: list[str]) -> dict:
-    joined = ",".join([f"{s}USDT" for s in symbols])
-    r = requests.get(f"{BINANCE_API}/fapi/v1/ticker/price",
-                     params={"symbols": f"[{joined}]"})
-    r.raise_for_status()
-    return {item["symbol"]: float(item["price"]) for item in r.json()}
+    return asyncio.run(fetch_binance_prices_async(symbols))
 
 
 def fetch_mexc_prices(symbols: list[str]) -> dict:
@@ -53,6 +61,18 @@ def fetch_mexc_prices(symbols: list[str]) -> dict:
         except Exception:
             pass
     return result
+
+
+async def fetch_mexc_prices_async(symbols: list[str]) -> dict:
+    async def _fetch_one(coin):
+        try:
+            ticker = await get_ticker_async(f"{coin}_USDT")
+            return coin, float(ticker["data"]["lastPrice"])
+        except Exception:
+            return coin, None
+
+    pairs = await asyncio.gather(*(_fetch_one(coin) for coin in symbols))
+    return {coin: price for coin, price in pairs if price is not None}
 
 
 def render(mexc: dict, binance: dict, coins: list[str]):
@@ -81,13 +101,17 @@ def render(mexc: dict, binance: dict, coins: list[str]):
 
 
 def run():
+    asyncio.run(run_async())
+
+
+async def run_async():
     mode = "DEMO" if MEXC_DEMO else "LIVE"
     print(f"{'='*50}")
     print(f"  MEXC ZERO-FEE SCANNER ({mode})")
     print(f"  Завантажую 0-комісійні USDT монети...")
 
     try:
-        coins = load_coins()
+        coins = await load_coins_async()
     except Exception as e:
         print(f"  Помилка: {e}")
         return
@@ -99,7 +123,7 @@ def run():
     print(f"{'='*50}")
     print(f"  Торгівля вимкнена. Увімкни через дашборд: http://localhost:5000")
     print(f"{'='*50}")
-    time.sleep(2)
+    await asyncio.sleep(2)
 
     while True:
         try:
@@ -109,16 +133,18 @@ def run():
                 Path("stop_signal.txt").unlink(missing_ok=True)
                 break
 
-            mexc = fetch_mexc_prices(coins)
-            binance = fetch_binance_prices(coins)
+            mexc, binance = await asyncio.gather(
+                fetch_mexc_prices_async(coins),
+                fetch_binance_prices_async(coins),
+            )
             render(mexc, binance, coins)
-            time.sleep(POLL_INTERVAL)
+            await asyncio.sleep(POLL_INTERVAL)
         except KeyboardInterrupt:
             print("\n[STOP] Сканер зупинено")
             break
         except Exception as e:
             print(f"[ERROR] {e}")
-            time.sleep(POLL_INTERVAL)
+            await asyncio.sleep(POLL_INTERVAL)
 
 
 if __name__ == "__main__":

@@ -1,12 +1,17 @@
 import os
 import time
 import requests
+import functools
 from datetime import datetime
 from dotenv import load_dotenv
 
 from exchange.coins import COINS, binance_symbol, mexc_symbol
 from exchange.mexc import get_ticker as mexc_get_ticker
 from trading.paper import PaperAccount, MARGIN_PER_TRADE, LEVERAGE, INITIAL_BALANCE
+from utils.logging_config import get_logger, log_print
+
+logger = get_logger(__name__)
+print = functools.partial(log_print, logger)
 
 load_dotenv()
 
