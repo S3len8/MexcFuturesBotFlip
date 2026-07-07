@@ -3,6 +3,7 @@ import json
 import asyncio
 import threading
 import functools
+import math
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
@@ -35,13 +36,15 @@ ENTRY_THRESHOLDS = {
 DEFAULT_ENTRY_THRESHOLD = 0.001  # 0.1% для остальных монет
 CLOSE_THRESHOLD = 0.0002
 STALE_TIMEOUT = 60
-MAX_SPREAD_PCT = 0.01
+MAX_MEXC_TICK_SPREAD_PCT = 0.09
+MAX_SPREAD_PCT = MAX_MEXC_TICK_SPREAD_PCT
+ENTRY_COMPARE_DECIMALS = 5
 SPREAD_REFRESH_INTERVAL = 10
 ORDERBOOK_MIN_FILL_RATIO = 1.05
-ORDERBOOK_PREFLIGHT_MAX_AGE = 10.0
+ORDERBOOK_PREFLIGHT_MAX_AGE = 0.5
 ORDERBOOK_ENTRY_LEVELS = 2
-REAL_ENTRY_EDGE_BUFFER_PCT = 0.03
-REAL_GRAM_SHORT_EDGE_BUFFER_PCT = 0.06
+REAL_ENTRY_EDGE_BUFFER_PCT = 0
+REAL_GRAM_SHORT_EDGE_BUFFER_PCT = 0
 REAL_MIN_CONVERGENCE_PNL_PCT = 0.0
 FAST_GUARD_INTERVAL = 0.2
 REAL_FAST_STOP_PCT = 0.07
@@ -114,6 +117,8 @@ DEFAULT_SETTINGS = {
     "session_order_limit": 12000,
     "max_orders_per_hour": 360,
     "max_margin_usdt": 12,
+    "manual_position_value_enabled": False,
+    "manual_position_value_usdt": 0,
     "use_paper2_preset_for_real": False,
     "fetch_trade_coins_only": False,
 }
@@ -324,6 +329,8 @@ _mexc_ws_prices: dict[str, float] = {}
 _mexc_ws_prices_ts: dict[str, float] = {}
 _binance_ws_prices: dict[str, float] = {}
 _binance_ws_prices_ts: dict[str, float] = {}
+_binance_books: dict[str, dict] = {}
+_binance_books_ts: dict[str, float] = {}
 _mexc_ws_depth_ts: dict[str, float] = {}
 
 _cache = {
@@ -424,6 +431,8 @@ DEFAULT_SETTINGS.update({
     "session_order_limit": SESSION_ORDER_LIMIT,
     "max_orders_per_hour": MAX_ORDERS_PER_HOUR,
     "max_margin_usdt": MAX_MARGIN_USDT,
+    "manual_position_value_enabled": False,
+    "manual_position_value_usdt": 0,
 })
 _settings = load_settings()
 
@@ -613,12 +622,20 @@ def fetch_binance_prices(symbols: list[str]) -> dict:
     missing = [s for s in symbols if f"{_canonical(s)}USDT" not in result]
     if not missing:
         return result
-    syms = [f"{_canonical(s)}USDT" for s in missing]
+    wanted = {f"{_canonical(s)}USDT" for s in missing}
     try:
-        r = _requests_session.get(f"{BINANCE_API}/fapi/v1/ticker/price",
-                                  params={"symbols": json.dumps(syms)}, timeout=10)
+        r = _requests_session.get(f"{BINANCE_API}/fapi/v1/ticker/bookTicker", timeout=10)
         r.raise_for_status()
-        result.update({item["symbol"]: float(item["price"]) for item in r.json()})
+        now_ts = time.time()
+        for item in r.json():
+            symbol = item.get("symbol")
+            if symbol not in wanted:
+                continue
+            bid = float(item["bidPrice"])
+            ask = float(item["askPrice"])
+            _binance_books[symbol] = {"bid": bid, "ask": ask}
+            _binance_books_ts[symbol] = now_ts
+            result[symbol] = (bid + ask) / 2
         return result
     except Exception:
         return result
@@ -710,6 +727,30 @@ def _fresh_binance_ws_prices(symbols: list[str]) -> dict:
     return _fresh_ws_prices(_binance_ws_prices, _binance_ws_prices_ts, binance_symbols)
 
 
+def _binance_book(symbol: str, max_age: float = WS_PRICE_MAX_AGE) -> dict | None:
+    book = _binance_books.get(symbol)
+    if book and time.time() - _binance_books_ts.get(symbol, 0) <= max_age:
+        return book
+    return None
+
+
+def _binance_bid_ask(symbol: str) -> tuple[float | None, float | None]:
+    book = _binance_book(symbol)
+    if not book:
+        return None, None
+    return book.get("bid"), book.get("ask")
+
+
+def _mexc_book_snapshot(ob: dict | None) -> dict:
+    ob = ob or {}
+    return {
+        "bid": ob.get("bid"),
+        "ask": ob.get("ask"),
+        "bid_qty": ob.get("bid_qty_2", ob.get("bid_qty")),
+        "ask_qty": ob.get("ask_qty_2", ob.get("ask_qty")),
+    }
+
+
 def _depth_summary_from_levels(symbol: str, asks: list, bids: list) -> dict | None:
     if not asks or not bids:
         return None
@@ -783,7 +824,7 @@ async def _binance_market_ws_loop():
         if not symbols:
             await asyncio.sleep(1)
             continue
-        streams = [f"{_canonical(s).lower()}usdt@ticker" for s in symbols]
+        streams = [f"{_canonical(s).lower()}usdt@bookTicker" for s in symbols]
         url = "wss://fstream.binance.com/stream?streams=" + "/".join(streams)
         try:
             async with websockets.connect(url, ping_interval=20, ping_timeout=10, max_queue=256) as ws:
@@ -796,10 +837,16 @@ async def _binance_market_ws_loop():
                     msg = json.loads(raw)
                     data = msg.get("data") or msg
                     symbol = data.get("s")
-                    price = data.get("c")
-                    if symbol and price:
-                        _binance_ws_prices[symbol] = float(price)
-                        _binance_ws_prices_ts[symbol] = time.time()
+                    bid = data.get("b")
+                    ask = data.get("a")
+                    if symbol and bid and ask:
+                        bid_f = float(bid)
+                        ask_f = float(ask)
+                        now_ts = time.time()
+                        _binance_books[symbol] = {"bid": bid_f, "ask": ask_f}
+                        _binance_books_ts[symbol] = now_ts
+                        _binance_ws_prices[symbol] = (bid_f + ask_f) / 2
+                        _binance_ws_prices_ts[symbol] = now_ts
         except Exception as e:
             print(f"[WS] Binance reconnect: {e}")
             await asyncio.sleep(2)
@@ -956,6 +1003,29 @@ def _real_executable_change_pct(coin: str, entry_price: float, side: str,
     return (entry_price - executable_exit) / entry_price * 100, executable_exit
 
 
+def _mexc_tick_size(symbol: str) -> float:
+    scale = int(get_contract_size(symbol).get("priceScale", 4))
+    return 10 ** (-scale)
+
+
+def _mexc_spread_allowed(symbol: str, ob: dict) -> tuple[bool, str]:
+    spread_pct = float(ob.get("spread_pct") or 999)
+    spread_amount = float(ob.get("spread_amount") or 0)
+    tick = _mexc_tick_size(symbol)
+    if spread_pct > MAX_MEXC_TICK_SPREAD_PCT:
+        return False, f"спред {spread_pct:.3f}% > {MAX_MEXC_TICK_SPREAD_PCT}%"
+    if spread_amount > tick + (tick * 1e-6):
+        return False, f"спред {spread_amount:.8f} > tick {tick:.8f}"
+    return True, ""
+
+
+def _ceil_for_entry_compare(value: float | int | None) -> float:
+    if value is None:
+        return 0.0
+    factor = 10 ** ENTRY_COMPARE_DECIMALS
+    return math.ceil(float(value) * factor) / factor
+
+
 def _orderbook_sized_entry(coin: str, side_label: str, requested_vol: float) -> tuple[bool, float, str, dict | None]:
     ob = _fresh_orderbook_summary(coin)
     if not ob:
@@ -1033,9 +1103,15 @@ def _sync_pending_real_opens(raw_positions: dict | None, pos_set: set[str]):
             _position_entry[coin] = {
                 "entry_price": real_entry,
                 "entry_binance": pending["entry_binance"],
+                "entry_binance_bid": pending.get("entry_binance_bid"),
+                "entry_binance_ask": pending.get("entry_binance_ask"),
                 "opened_at": pending["opened_at"],
                 "side": pending["side"],
                 "entry_fee": 0.0,
+                "entry_mexc_bid": pending.get("entry_mexc_bid"),
+                "entry_mexc_ask": pending.get("entry_mexc_ask"),
+                "entry_mexc_bid_qty": pending.get("entry_mexc_bid_qty"),
+                "entry_mexc_ask_qty": pending.get("entry_mexc_ask_qty"),
             }
             _position_open_time[coin] = pending["opened_at"]
             pos_set.add(coin)
@@ -1112,8 +1188,23 @@ def _save_real_close(record: dict, exchange_pos: dict | None = None):
         opened_at=record["opened_at"],
         entry_binance_price=e_binance,
         exit_binance_price=record["exit_binance"],
+        entry_binance_bid=record.get("entry_binance_bid"),
+        entry_binance_ask=record.get("entry_binance_ask"),
         entry_fee=entry_fee,
         exit_fee=exit_fee,
+        entry_mexc_bid=record.get("entry_mexc_bid"),
+        entry_mexc_ask=record.get("entry_mexc_ask"),
+        entry_mexc_bid_qty=record.get("entry_mexc_bid_qty"),
+        entry_mexc_ask_qty=record.get("entry_mexc_ask_qty"),
+        exit_mexc_bid=record.get("exit_mexc_bid"),
+        exit_mexc_ask=record.get("exit_mexc_ask"),
+        exit_mexc_bid_qty=record.get("exit_mexc_bid_qty"),
+        exit_mexc_ask_qty=record.get("exit_mexc_ask_qty"),
+        exit_binance_bid=record.get("exit_binance_bid"),
+        exit_binance_ask=record.get("exit_binance_ask"),
+        intended_exit_price=record.get("intended_exit_price"),
+        intended_exit_bid=record.get("intended_exit_bid"),
+        intended_exit_ask=record.get("intended_exit_ask"),
     )
     _write_real_trades_csv()
     total_fee = entry_fee + exit_fee
@@ -1175,6 +1266,7 @@ def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[str], 
     s = _real_effective_settings()
     margin_fraction = s.get("margin_fraction", 0.25)
     target_leverage = s.get("target_leverage", 0)
+    manual_position_value = float(s.get("manual_position_value_usdt") or 0) if s.get("manual_position_value_enabled") else 0.0
     max_trades = s.get("max_trades_per_day", 100)
 
     missing_prices = 0
@@ -1234,12 +1326,54 @@ def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[str], 
                 _do_close(coin, m_price, b_price, reason)
 
         threshold = ENTRY_THRESHOLDS.get(_canonical(coin).upper(), DEFAULT_ENTRY_THRESHOLD)
-        if b_price and abs(deviation) >= threshold and not in_pos:
+        if b_price and not in_pos:
             if len(pos_set) >= MAX_OPEN_POSITIONS:
                 continue
             if _trading_coins and coin.upper() not in _trading_coins and _canonical(coin).upper() not in _trading_coins:
                 continue
-            side_label = "LONG" if deviation > 0 else "SHORT"
+            sym = f"{coin}_USDT"
+            ob = _fresh_orderbook_summary(coin)
+            if not ob:
+                print(f"[TRADE] SKIP {coin}: стакан недоступний")
+                continue
+            spread_ok, spread_reason = _mexc_spread_allowed(sym, ob)
+            if not spread_ok:
+                print(f"[TRADE] SKIP {coin}: {spread_reason}")
+                continue
+            binance_symbol = f"{_canonical(coin)}USDT"
+            binance_bid, binance_ask = _binance_bid_ask(binance_symbol)
+            if not binance_bid or not binance_ask:
+                print(f"[TRADE] SKIP {coin}: Binance bid/ask недоступні")
+                continue
+
+            mexc_ask = float(ob["ask"])
+            mexc_bid = float(ob["bid"])
+            mexc_internal_ratio = mexc_ask / mexc_bid
+            long_ratio = binance_bid / mexc_ask
+            short_ratio = mexc_bid / binance_ask
+            long_edge_pct = (long_ratio - 1) * 100
+            short_edge_pct = (short_ratio - 1) * 100
+            mexc_internal_ratio_cmp = _ceil_for_entry_compare(mexc_internal_ratio)
+            long_ratio_cmp = _ceil_for_entry_compare(long_ratio)
+            short_ratio_cmp = _ceil_for_entry_compare(short_ratio)
+            threshold_pct_cmp = _ceil_for_entry_compare(threshold * 100)
+            long_edge_pct_cmp = _ceil_for_entry_compare(long_edge_pct)
+            short_edge_pct_cmp = _ceil_for_entry_compare(short_edge_pct)
+            if long_ratio_cmp >= mexc_internal_ratio_cmp and long_edge_pct_cmp >= threshold_pct_cmp:
+                side_label = "LONG"
+                effective_deviation = long_ratio - 1
+                executable_entry = mexc_ask
+                binance_entry_ref = binance_bid
+                effective_edge_pct = long_edge_pct_cmp
+            elif short_ratio_cmp >= mexc_internal_ratio_cmp and short_edge_pct_cmp >= threshold_pct_cmp:
+                side_label = "SHORT"
+                effective_deviation = -(short_ratio - 1)
+                executable_entry = mexc_bid
+                binance_entry_ref = binance_ask
+                effective_edge_pct = short_edge_pct_cmp
+            else:
+                continue
+
             ban = _real_auto_bans.get(_real_pair_key(coin, side_label))
             if ban and ban.get("until", 0) > now_ts:
                 continue
@@ -1247,28 +1381,12 @@ def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[str], 
             last_sig = _last_signal_time.get(coin, 0)
             if now_ts - last_sig < SIGNAL_COOLDOWN:
                 continue
-            # Check spread before entering
-            ob = _fresh_orderbook_summary(coin)
-            spread_pct = ob.get("spread_pct", 999) if ob else None
-            if spread_pct is not None and spread_pct > MAX_SPREAD_PCT:
-                print(f"[TRADE] SKIP {coin}: спред {spread_pct:.2f}% > {MAX_SPREAD_PCT}%")
-                continue
-            if not ob:
-                print(f"[TRADE] SKIP {coin}: стакан недоступний")
-                continue
-            executable_entry = ob["ask"] if side_label == "LONG" else ob["bid"]
-            effective_deviation = (b_price - executable_entry) / executable_entry
-            if side_label == "LONG" and effective_deviation <= 0:
-                continue
-            if side_label == "SHORT" and effective_deviation >= 0:
-                continue
-            effective_edge_pct = abs(effective_deviation) * 100
-            if effective_edge_pct < threshold * 100:
-                continue
+            spread_pct = ob.get("spread_pct", 999)
             entry_buffer = REAL_ENTRY_EDGE_BUFFER_PCT
             if _canonical(coin).upper() == "GRAM" and side_label == "SHORT":
                 entry_buffer = REAL_GRAM_SHORT_EDGE_BUFFER_PCT
-            if spread_pct is not None and effective_edge_pct <= spread_pct + entry_buffer:
+            required_edge_pct = _ceil_for_entry_compare((spread_pct or 0) + entry_buffer)
+            if spread_pct is not None and effective_edge_pct <= required_edge_pct:
                 print(
                     f"[TRADE] SKIP {coin}: edge {effective_edge_pct:.4f}% <= "
                     f"spread {spread_pct:.4f}% + buffer {entry_buffer:.4f}%"
@@ -1303,7 +1421,11 @@ def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[str], 
                 leverage = min(50, max_lev)  # auto: макс. доступне до 50x
             if leverage < 1:
                 leverage = 1
-            position_value = margin * leverage
+            if manual_position_value > 0:
+                position_value = manual_position_value
+                margin = position_value / leverage
+            else:
+                position_value = margin * leverage
             vol = calc_volume(sym, position_value, executable_entry)
             ok_book, sized_vol, book_reason, ob = _orderbook_sized_entry(coin, side_label, vol)
             if not ok_book:
@@ -1313,7 +1435,8 @@ def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[str], 
                 print(f"[TRADE] SIZE {coin}: {book_reason}")
                 vol = sized_vol
             try:
-                side = 1 if deviation > 0 else 3
+                entry_book = _mexc_book_snapshot(ob)
+                side = 1 if side_label == "LONG" else 3
                 label = side_label
                 position_type = 1 if side == 1 else 2
                 resp = submit_order(sym, side, vol, 0, order_type=5, open_type=2, leverage=leverage)
@@ -1325,11 +1448,17 @@ def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[str], 
                         "position_type": position_type,
                         "side": label,
                         "entry_price": executable_entry,
-                        "entry_binance": b_price,
+                        "entry_binance": binance_entry_ref,
+                        "entry_binance_bid": binance_bid,
+                        "entry_binance_ask": binance_ask,
                         "opened_at": time.time(),
                         "queued_at": time.time(),
                         "leverage": leverage,
                         "vol": vol,
+                        "entry_mexc_bid": entry_book["bid"],
+                        "entry_mexc_ask": entry_book["ask"],
+                        "entry_mexc_bid_qty": entry_book["bid_qty"],
+                        "entry_mexc_ask_qty": entry_book["ask_qty"],
                     })
                     _daily_trades += 1
                     pending_open_coins.add(coin)
@@ -1382,6 +1511,12 @@ def _do_close(coin: str, price: float, binance_price: float, reason: str):
                     pnl = 0.0
                     pnl_percent = 0.0
                 opened_ts = _position_open_time.get(coin, 0)
+                exit_ob = get_orderbook_summary(p["symbol"])
+                exit_book = _mexc_book_snapshot(exit_ob)
+                exit_binance_bid, exit_binance_ask = _binance_bid_ask(f"{_canonical(coin)}USDT")
+                intended_exit_price = price
+                intended_exit_bid = exit_book["bid"]
+                intended_exit_ask = exit_book["ask"]
 
                 close_resp = close_position(
                     symbol=p["symbol"],
@@ -1400,7 +1535,8 @@ def _do_close(coin: str, price: float, binance_price: float, reason: str):
                     entry_info = _position_entry.pop(coin, {})
                     e_binance = entry_info.get("entry_binance") or 0
                     entry_fee = entry_info.get("entry_fee") or 0.0
-                    exit_binance_text = f"{binance_price:.4f}" if binance_price else "-"
+                    exit_binance_ref = binance_price or (exit_binance_bid if side_str == "LONG" else exit_binance_ask)
+                    exit_binance_text = f"{exit_binance_ref:.4f}" if exit_binance_ref else "-"
                     print(f"[EXIT] CLOSE {side_str} {coin} | {reason} | "
                           f"MEXC: {entry_price:.4f} -> {price:.4f} | "
                           f"BINANCE: {e_binance:.4f} -> {exit_binance_text} | "
@@ -1419,10 +1555,25 @@ def _do_close(coin: str, price: float, binance_price: float, reason: str):
                         "reason": reason,
                         "opened_at": opened_ts,
                         "entry_binance": e_binance,
-                        "exit_binance": binance_price,
+                        "entry_binance_bid": entry_info.get("entry_binance_bid"),
+                        "entry_binance_ask": entry_info.get("entry_binance_ask"),
+                        "exit_binance": exit_binance_ref,
                         "entry_fee": entry_fee,
                         "exit_fee": exit_fee,
                         "time_held": time_held,
+                        "entry_mexc_bid": entry_info.get("entry_mexc_bid"),
+                        "entry_mexc_ask": entry_info.get("entry_mexc_ask"),
+                        "entry_mexc_bid_qty": entry_info.get("entry_mexc_bid_qty"),
+                        "entry_mexc_ask_qty": entry_info.get("entry_mexc_ask_qty"),
+                        "exit_mexc_bid": exit_book["bid"],
+                        "exit_mexc_ask": exit_book["ask"],
+                        "exit_mexc_bid_qty": exit_book["bid_qty"],
+                        "exit_mexc_ask_qty": exit_book["ask_qty"],
+                        "exit_binance_bid": exit_binance_bid,
+                        "exit_binance_ask": exit_binance_ask,
+                        "intended_exit_price": intended_exit_price,
+                        "intended_exit_bid": intended_exit_bid,
+                        "intended_exit_ask": intended_exit_ask,
                         "queued_at": time.time(),
                         "attempts": 0,
                     })
@@ -1523,6 +1674,38 @@ def _close_all_paper_positions(account: PaperAccount | None = None, reason="bot 
 _REAL_CSV = Path(__file__).parent / "real_trades.csv"
 
 
+def _real_trade_csv_columns() -> list[str]:
+    return [
+        "symbol", "side", "entry_price", "exit_price", "volume",
+        "pnl", "pnl_percent", "reason", "entry_binance_price",
+        "entry_binance_bid", "entry_binance_ask", "exit_binance_price",
+        "entry_mexc_bid", "entry_mexc_ask",
+        "entry_mexc_bid_qty", "entry_mexc_ask_qty", "exit_mexc_bid",
+        "exit_mexc_ask", "exit_mexc_bid_qty", "exit_mexc_ask_qty",
+        "exit_binance_bid", "exit_binance_ask", "intended_exit_price",
+        "intended_exit_bid", "intended_exit_ask", "entry_fee", "exit_fee",
+        "total_fee", "opened_at", "closed_at",
+    ]
+
+
+def _real_trade_csv_row(t: dict) -> list:
+    return [
+        t["symbol"], t["side"], t["entry_price"], t["exit_price"],
+        t["volume"], t["pnl"], t["pnl_percent"], t["reason"],
+        t.get("entry_binance_price", ""), t.get("entry_binance_bid", ""),
+        t.get("entry_binance_ask", ""), t.get("exit_binance_price", ""),
+        t.get("entry_mexc_bid", ""), t.get("entry_mexc_ask", ""),
+        t.get("entry_mexc_bid_qty", ""), t.get("entry_mexc_ask_qty", ""),
+        t.get("exit_mexc_bid", ""), t.get("exit_mexc_ask", ""),
+        t.get("exit_mexc_bid_qty", ""), t.get("exit_mexc_ask_qty", ""),
+        t.get("exit_binance_bid", ""), t.get("exit_binance_ask", ""),
+        t.get("intended_exit_price", ""), t.get("intended_exit_bid", ""),
+        t.get("intended_exit_ask", ""), t.get("entry_fee", 0),
+        t.get("exit_fee", 0), t.get("total_fee", 0),
+        t.get("opened_at", ""), t.get("closed_at", ""),
+    ]
+
+
 def _write_real_trades_csv():
     import csv
     trades = db.get_trade_history(limit=10000)
@@ -1530,20 +1713,9 @@ def _write_real_trades_csv():
         return
     with open(_REAL_CSV, "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
-        w.writerow([
-            "symbol", "side", "entry_price", "exit_price", "volume",
-            "pnl", "pnl_percent", "reason", "entry_binance_price",
-            "exit_binance_price", "entry_fee", "exit_fee", "total_fee",
-            "opened_at", "closed_at",
-        ])
+        w.writerow(_real_trade_csv_columns())
         for t in trades:
-            w.writerow([
-                t["symbol"], t["side"], t["entry_price"], t["exit_price"],
-                t["volume"], t["pnl"], t["pnl_percent"], t["reason"],
-                t.get("entry_binance_price", ""), t.get("exit_binance_price", ""),
-                t.get("entry_fee", 0), t.get("exit_fee", 0), t.get("total_fee", 0),
-                t.get("opened_at", ""), t.get("closed_at", ""),
-            ])
+            w.writerow(_real_trade_csv_row(t))
 
 
 def _paper_position_change_pct(pos, price: float) -> float:
@@ -2770,20 +2942,9 @@ async def real_trades_csv():
     trades = db.get_trade_history(limit=10000)
     output = io.StringIO()
     w = csv.writer(output)
-    w.writerow([
-        "symbol", "side", "entry_price", "exit_price", "volume",
-        "pnl", "pnl_percent", "reason", "entry_binance_price",
-        "exit_binance_price", "entry_fee", "exit_fee", "total_fee",
-        "opened_at", "closed_at",
-    ])
+    w.writerow(_real_trade_csv_columns())
     for t in trades:
-        w.writerow([
-            t["symbol"], t["side"], t["entry_price"], t["exit_price"],
-            t["volume"], t["pnl"], t["pnl_percent"], t["reason"],
-            t.get("entry_binance_price", ""), t.get("exit_binance_price", ""),
-            t.get("entry_fee", 0), t.get("exit_fee", 0), t.get("total_fee", 0),
-            t.get("opened_at", ""), t.get("closed_at", ""),
-        ])
+        w.writerow(_real_trade_csv_row(t))
     return Response(output.getvalue(), media_type="text/csv",
                     headers={"Content-Disposition": "attachment; filename=real_trades.csv"})
 

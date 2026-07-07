@@ -7,6 +7,8 @@
   "session_order_limit": 12000,
   "max_orders_per_hour": 360,
   "max_margin_usdt": 12.0,
+  "manual_position_value_enabled": true,
+  "manual_position_value_usdt": 20,
   "use_paper2_preset_for_real": true,
   "fetch_trade_coins_only": true
 }

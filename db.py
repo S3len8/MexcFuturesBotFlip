@@ -1,6 +1,6 @@
 import os
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from dotenv import load_dotenv
 from pathlib import Path
 
@@ -60,7 +60,22 @@ def init_db():
             opened_at TIMESTAMP,
             closed_at TIMESTAMP DEFAULT NOW(),
             entry_binance_price DOUBLE PRECISION DEFAULT NULL,
+            entry_binance_bid DOUBLE PRECISION DEFAULT NULL,
+            entry_binance_ask DOUBLE PRECISION DEFAULT NULL,
             exit_binance_price DOUBLE PRECISION DEFAULT NULL,
+            entry_mexc_bid DOUBLE PRECISION DEFAULT NULL,
+            entry_mexc_ask DOUBLE PRECISION DEFAULT NULL,
+            entry_mexc_bid_qty DOUBLE PRECISION DEFAULT NULL,
+            entry_mexc_ask_qty DOUBLE PRECISION DEFAULT NULL,
+            exit_mexc_bid DOUBLE PRECISION DEFAULT NULL,
+            exit_mexc_ask DOUBLE PRECISION DEFAULT NULL,
+            exit_mexc_bid_qty DOUBLE PRECISION DEFAULT NULL,
+            exit_mexc_ask_qty DOUBLE PRECISION DEFAULT NULL,
+            exit_binance_bid DOUBLE PRECISION DEFAULT NULL,
+            exit_binance_ask DOUBLE PRECISION DEFAULT NULL,
+            intended_exit_price DOUBLE PRECISION DEFAULT NULL,
+            intended_exit_bid DOUBLE PRECISION DEFAULT NULL,
+            intended_exit_ask DOUBLE PRECISION DEFAULT NULL,
             entry_fee DOUBLE PRECISION DEFAULT 0,
             exit_fee DOUBLE PRECISION DEFAULT 0,
             total_fee DOUBLE PRECISION DEFAULT 0
@@ -69,7 +84,22 @@ def init_db():
     # Додаємо нові колонки для старих БД (не ламає, якщо вже є)
     columns = {
         "entry_binance_price": "DOUBLE PRECISION DEFAULT NULL",
+        "entry_binance_bid": "DOUBLE PRECISION DEFAULT NULL",
+        "entry_binance_ask": "DOUBLE PRECISION DEFAULT NULL",
         "exit_binance_price": "DOUBLE PRECISION DEFAULT NULL",
+        "entry_mexc_bid": "DOUBLE PRECISION DEFAULT NULL",
+        "entry_mexc_ask": "DOUBLE PRECISION DEFAULT NULL",
+        "entry_mexc_bid_qty": "DOUBLE PRECISION DEFAULT NULL",
+        "entry_mexc_ask_qty": "DOUBLE PRECISION DEFAULT NULL",
+        "exit_mexc_bid": "DOUBLE PRECISION DEFAULT NULL",
+        "exit_mexc_ask": "DOUBLE PRECISION DEFAULT NULL",
+        "exit_mexc_bid_qty": "DOUBLE PRECISION DEFAULT NULL",
+        "exit_mexc_ask_qty": "DOUBLE PRECISION DEFAULT NULL",
+        "exit_binance_bid": "DOUBLE PRECISION DEFAULT NULL",
+        "exit_binance_ask": "DOUBLE PRECISION DEFAULT NULL",
+        "intended_exit_price": "DOUBLE PRECISION DEFAULT NULL",
+        "intended_exit_bid": "DOUBLE PRECISION DEFAULT NULL",
+        "intended_exit_ask": "DOUBLE PRECISION DEFAULT NULL",
         "entry_fee": "DOUBLE PRECISION DEFAULT 0",
         "exit_fee": "DOUBLE PRECISION DEFAULT 0",
         "total_fee": "DOUBLE PRECISION DEFAULT 0",
@@ -227,7 +257,15 @@ def save_trade(symbol: str, side: str, entry_price: float, exit_price: float,
                volume: float, pnl: float, pnl_percent: float,
                reason: str, opened_at: float,
                entry_binance_price: float = None, exit_binance_price: float = None,
-               entry_fee: float = 0.0, exit_fee: float = 0.0):
+               entry_binance_bid: float = None, entry_binance_ask: float = None,
+               entry_fee: float = 0.0, exit_fee: float = 0.0,
+               entry_mexc_bid: float = None, entry_mexc_ask: float = None,
+               entry_mexc_bid_qty: float = None, entry_mexc_ask_qty: float = None,
+               exit_mexc_bid: float = None, exit_mexc_ask: float = None,
+               exit_mexc_bid_qty: float = None, exit_mexc_ask_qty: float = None,
+               exit_binance_bid: float = None, exit_binance_ask: float = None,
+               intended_exit_price: float = None, intended_exit_bid: float = None,
+               intended_exit_ask: float = None):
     try:
         total_fee = (entry_fee or 0.0) + (exit_fee or 0.0)
         conn = _get_conn()
@@ -235,13 +273,23 @@ def save_trade(symbol: str, side: str, entry_price: float, exit_price: float,
         cur.execute("""
             INSERT INTO closed_trades
                 (symbol, side, entry_price, exit_price, volume, pnl, pnl_percent, reason, opened_at,
-                 entry_binance_price, exit_binance_price, entry_fee, exit_fee, total_fee)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                 entry_binance_price, entry_binance_bid, entry_binance_ask, exit_binance_price,
+                 entry_mexc_bid, entry_mexc_ask, entry_mexc_bid_qty, entry_mexc_ask_qty,
+                 exit_mexc_bid, exit_mexc_ask, exit_mexc_bid_qty, exit_mexc_ask_qty,
+                 exit_binance_bid, exit_binance_ask,
+                 intended_exit_price, intended_exit_bid, intended_exit_ask,
+                 entry_fee, exit_fee, total_fee)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         """, (
             symbol, side, entry_price, exit_price, volume,
             pnl, pnl_percent,
-            reason, datetime.fromtimestamp(opened_at) if opened_at else None,
-            entry_binance_price, exit_binance_price, entry_fee, exit_fee, total_fee,
+            reason, datetime.fromtimestamp(opened_at, tz=timezone.utc).replace(tzinfo=None) if opened_at else None,
+            entry_binance_price, entry_binance_bid, entry_binance_ask, exit_binance_price,
+            entry_mexc_bid, entry_mexc_ask, entry_mexc_bid_qty, entry_mexc_ask_qty,
+            exit_mexc_bid, exit_mexc_ask, exit_mexc_bid_qty, exit_mexc_ask_qty,
+            exit_binance_bid, exit_binance_ask,
+            intended_exit_price, intended_exit_bid, intended_exit_ask,
+            entry_fee, exit_fee, total_fee,
         ))
         cur.close()
     except Exception as e:
@@ -255,7 +303,12 @@ def get_trade_history(limit: int = 100) -> list[dict]:
         cur.execute("""
             SELECT id, symbol, side, entry_price, exit_price, volume,
                    pnl, pnl_percent, reason, opened_at, closed_at,
-                   entry_binance_price, exit_binance_price, entry_fee, exit_fee, total_fee
+                   entry_binance_price, entry_binance_bid, entry_binance_ask, exit_binance_price,
+                   entry_mexc_bid, entry_mexc_ask, entry_mexc_bid_qty, entry_mexc_ask_qty,
+                   exit_mexc_bid, exit_mexc_ask, exit_mexc_bid_qty, exit_mexc_ask_qty,
+                   exit_binance_bid, exit_binance_ask,
+                   intended_exit_price, intended_exit_bid, intended_exit_ask,
+                   entry_fee, exit_fee, total_fee
             FROM closed_trades
             ORDER BY closed_at DESC
             LIMIT %s
@@ -276,10 +329,25 @@ def get_trade_history(limit: int = 100) -> list[dict]:
                 "opened_at": r[9].strftime("%Y-%m-%d %H:%M:%S") if r[9] else "",
                 "closed_at": r[10].strftime("%Y-%m-%d %H:%M:%S") if r[10] else "",
                 "entry_binance_price": r[11],
-                "exit_binance_price": r[12],
-                "entry_fee": r[13],
-                "exit_fee": r[14],
-                "total_fee": r[15],
+                "entry_binance_bid": r[12],
+                "entry_binance_ask": r[13],
+                "exit_binance_price": r[14],
+                "entry_mexc_bid": r[15],
+                "entry_mexc_ask": r[16],
+                "entry_mexc_bid_qty": r[17],
+                "entry_mexc_ask_qty": r[18],
+                "exit_mexc_bid": r[19],
+                "exit_mexc_ask": r[20],
+                "exit_mexc_bid_qty": r[21],
+                "exit_mexc_ask_qty": r[22],
+                "exit_binance_bid": r[23],
+                "exit_binance_ask": r[24],
+                "intended_exit_price": r[25],
+                "intended_exit_bid": r[26],
+                "intended_exit_ask": r[27],
+                "entry_fee": r[28],
+                "exit_fee": r[29],
+                "total_fee": r[30],
             }
             for r in rows
         ]
