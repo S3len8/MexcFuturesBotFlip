@@ -404,7 +404,7 @@ async def setup_leverage_for_coins_async():
     for coin in coins:
         try:
             sym = f"{coin}_USDT"
-            max_lev = await get_max_leverage_async(sym)
+            max_lev = await _max_leverage_cached_async(sym)
             lev = min(target, max_lev) if target and target > 0 else min(50, max_lev)
             lev = max(1, lev)
             long_resp, short_resp = await asyncio.gather(
@@ -460,6 +460,22 @@ _binance_ws_prices_ts: dict[str, float] = {}
 _binance_books: dict[str, dict] = {}
 _binance_books_ts: dict[str, float] = {}
 _mexc_ws_depth_ts: dict[str, float] = {}
+_binance_ws_diag = {
+    "last_connected_at": 0.0,
+    "last_reconnect_at": 0.0,
+    "last_reconnect_reason": "",
+    "last_stream_url": "",
+    "subscribed_symbols": [],
+    "gram_in_stream_url": False,
+}
+_real_bans_refreshed_at = 0.0
+_max_leverage_cache: dict[str, tuple[float, int]] = {}
+_mexc_tick_cache: dict[str, tuple[float, float]] = {}
+MAX_LEVERAGE_CACHE_TTL = 600
+MEXC_TICK_CACHE_TTL = 3600
+REAL_BAN_REFRESH_INTERVAL = 10
+SLOW_ACCOUNT_REFRESH_INTERVAL = 2.0
+SLOW_POSITIONS_REFRESH_INTERVAL = 1.0
 
 _cache = {
     "bot_status": "stopped",
@@ -619,9 +635,19 @@ def _real_effective_settings() -> dict:
 
 
 def _filtered_market_coins(coins: list[str]) -> list[str]:
-    if not _settings.get("fetch_trade_coins_only") or not _trading_coins:
+    allowed: set[str] = set()
+    if _trading_coins and (_settings.get("fetch_trade_coins_only") or _trading_enabled):
+        allowed.update(_canonical(c).upper() for c in _trading_coins)
+    if _paper2_enabled and _paper2_trading_coins:
+        allowed.update(_canonical(c).upper() for c in _paper2_trading_coins)
+    if _paper3_enabled and _paper3_trading_coins:
+        allowed.update(_canonical(c).upper() for c in _paper3_trading_coins)
+    allowed.update(_canonical(c).upper() for c in _position_entry)
+    allowed.update(_canonical(c).upper() for c in _position_open_time)
+    allowed.update(_canonical(p["coin"]).upper() for p in _pending_real_opens)
+    allowed.update(_canonical(p["coin"]).upper() for p in _pending_real_closes)
+    if not allowed:
         return coins
-    allowed = {_canonical(c).upper() for c in _trading_coins}
     return [
         coin for coin in coins
         if coin.upper() in allowed or _canonical(coin).upper() in allowed
@@ -887,6 +913,33 @@ def _market_ws_set_symbols(symbols: list[str]):
         threading.Thread(target=_run_binance_market_ws, daemon=True, name="binance-market-ws").start()
 
 
+def _format_ts(ts: float | int | None) -> str:
+    if not ts:
+        return ""
+    return datetime.fromtimestamp(float(ts)).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _binance_book_debug(symbol: str = "GRAMUSDT") -> dict:
+    now_ts = time.time()
+    ts = _binance_books_ts.get(symbol, 0.0)
+    book = _binance_books.get(symbol) or {}
+    return {
+        "symbol": symbol,
+        "book_count": len(_binance_books),
+        "last_update_ts": ts,
+        "last_update_at": _format_ts(ts),
+        "age_seconds": round(now_ts - ts, 3) if ts else None,
+        "bid": book.get("bid"),
+        "ask": book.get("ask"),
+        "in_stream_url": bool(_binance_ws_diag.get("gram_in_stream_url")),
+        "subscribed_symbols": list(_binance_ws_diag.get("subscribed_symbols") or []),
+        "last_stream_url": _binance_ws_diag.get("last_stream_url", ""),
+        "last_connected_at": _format_ts(_binance_ws_diag.get("last_connected_at", 0.0)),
+        "last_reconnect_at": _format_ts(_binance_ws_diag.get("last_reconnect_at", 0.0)),
+        "last_reconnect_reason": _binance_ws_diag.get("last_reconnect_reason", ""),
+    }
+
+
 def _ws_symbols_snapshot() -> tuple[str, ...]:
     with _market_ws_lock:
         return tuple(sorted(_market_ws_symbols))
@@ -923,6 +976,18 @@ def _binance_bid_ask(symbol: str) -> tuple[float | None, float | None]:
     if not book:
         return None, None
     return book.get("bid"), book.get("ask")
+
+
+def _log_binance_book_unavailable(symbol: str, coin: str) -> None:
+    debug = _binance_book_debug(symbol)
+    age = debug["age_seconds"]
+    age_text = "n/a" if age is None else f"{age:.3f}s"
+    print(
+        f"[TRADE] SKIP {coin}: Binance bid/ask недоступні | "
+        f"{symbol} age={age_text}, books={debug['book_count']}, "
+        f"in_stream={debug['in_stream_url']}, last_reconnect={debug['last_reconnect_at'] or '-'} "
+        f"{debug['last_reconnect_reason'] or ''}"
+    )
 
 
 def _mexc_book_snapshot(ob: dict | None) -> dict:
@@ -1013,7 +1078,17 @@ async def _binance_market_ws_loop():
         try:
             async with websockets.connect(url, ping_interval=20, ping_timeout=10, max_queue=256) as ws:
                 current_symbols = symbols
-                print(f"[WS] Binance market connected: {len(current_symbols)} symbols")
+                subscribed = [f"{_canonical(s).upper()}USDT" for s in current_symbols]
+                _binance_ws_diag.update({
+                    "last_connected_at": time.time(),
+                    "last_stream_url": url,
+                    "subscribed_symbols": subscribed,
+                    "gram_in_stream_url": "GRAMUSDT" in subscribed and "gramusdt@bookTicker" in url,
+                })
+                print(
+                    f"[WS] Binance market connected: {len(current_symbols)} symbols | "
+                    f"GRAMUSDT in stream={_binance_ws_diag['gram_in_stream_url']}"
+                )
                 while True:
                     if _ws_symbols_snapshot() != current_symbols:
                         break
@@ -1032,6 +1107,10 @@ async def _binance_market_ws_loop():
                         _binance_ws_prices[symbol] = (bid_f + ask_f) / 2
                         _binance_ws_prices_ts[symbol] = now_ts
         except Exception as e:
+            _binance_ws_diag.update({
+                "last_reconnect_at": time.time(),
+                "last_reconnect_reason": str(e),
+            })
             print(f"[WS] Binance reconnect: {e}")
             await asyncio.sleep(2)
 
@@ -1277,13 +1356,35 @@ async def _real_convergence_state_async(coin: str, side: str,
 
 
 def _mexc_tick_size(symbol: str) -> float:
+    now_ts = time.time()
+    cached = _mexc_tick_cache.get(symbol)
+    if cached and now_ts - cached[0] <= MEXC_TICK_CACHE_TTL:
+        return cached[1]
     scale = int(get_contract_size(symbol).get("priceScale", 4))
-    return 10 ** (-scale)
+    tick = 10 ** (-scale)
+    _mexc_tick_cache[symbol] = (now_ts, tick)
+    return tick
 
 
 async def _mexc_tick_size_async(symbol: str) -> float:
+    now_ts = time.time()
+    cached = _mexc_tick_cache.get(symbol)
+    if cached and now_ts - cached[0] <= MEXC_TICK_CACHE_TTL:
+        return cached[1]
     scale = int((await get_contract_size_async(symbol)).get("priceScale", 4))
-    return 10 ** (-scale)
+    tick = 10 ** (-scale)
+    _mexc_tick_cache[symbol] = (now_ts, tick)
+    return tick
+
+
+async def _max_leverage_cached_async(symbol: str) -> int:
+    now_ts = time.time()
+    cached = _max_leverage_cache.get(symbol)
+    if cached and now_ts - cached[0] <= MAX_LEVERAGE_CACHE_TTL:
+        return cached[1]
+    max_lev = await get_max_leverage_async(symbol)
+    _max_leverage_cache[symbol] = (now_ts, max_lev)
+    return max_lev
 
 
 def _mexc_spread_allowed(symbol: str, ob: dict) -> tuple[bool, str]:
@@ -1605,7 +1706,7 @@ async def _sync_pending_real_closes_async(force: bool = False):
 
 
 async def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[str], account: dict):
-    global _trade_stats, _position_open_time, _spreads, _daily_trades, _daily_trades_date
+    global _trade_stats, _position_open_time, _spreads, _daily_trades, _daily_trades_date, _real_bans_refreshed_at
     if _fee_kill_triggered:
         await _sync_pending_real_closes_async()
         return
@@ -1624,9 +1725,25 @@ async def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[
     max_trades = s.get("max_trades_per_day", 100)
 
     missing_prices = 0
-    if REAL_STRATEGY.get("optimizer_enabled", True):
+    if REAL_STRATEGY.get("optimizer_enabled", True) and now_ts - _real_bans_refreshed_at >= REAL_BAN_REFRESH_INTERVAL:
         await asyncio.to_thread(_real_refresh_auto_bans, now_ts)
-    strategy_coins = sorted(coins, key=lambda c: _real_strategy_sort_key(c, mexc, binance))
+        _real_bans_refreshed_at = now_ts
+    if _trading_coins:
+        selected = {_canonical(c).upper() for c in _trading_coins}
+        selected.update(_canonical(c).upper() for c in pos_set)
+        selected.update(_canonical(p["coin"]).upper() for p in _pending_real_opens)
+        candidate_coins = [
+            c for c in coins
+            if c.upper() in selected or _canonical(c).upper() in selected
+        ]
+    else:
+        candidate_coins = coins
+    if any(_canonical(c).upper() == "GRAM" for c in candidate_coins):
+        gram_first = [c for c in candidate_coins if _canonical(c).upper() == "GRAM"]
+        rest = [c for c in candidate_coins if _canonical(c).upper() != "GRAM"]
+        strategy_coins = gram_first + sorted(rest, key=lambda c: _real_strategy_sort_key(c, mexc, binance))
+    else:
+        strategy_coins = sorted(candidate_coins, key=lambda c: _real_strategy_sort_key(c, mexc, binance))
     pending_open_coins = {p["coin"] for p in _pending_real_opens}
     for coin in strategy_coins:
         m_price = mexc.get(coin)
@@ -1698,7 +1815,7 @@ async def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[
             binance_symbol = f"{_canonical(coin)}USDT"
             binance_bid, binance_ask = _binance_bid_ask(binance_symbol)
             if not binance_bid or not binance_ask:
-                print(f"[TRADE] SKIP {coin}: Binance bid/ask недоступні")
+                _log_binance_book_unavailable(binance_symbol, coin)
                 continue
 
             mexc_ask = float(ob["ask"])
@@ -3049,6 +3166,16 @@ async def update_cache_async():
                 "losses": _trade_stats["losses"],
                 "coins": coins_data,
                 "mexc_prices": mexc_prices,
+                "debug": {
+                    "binance_book": _binance_book_debug("GRAMUSDT"),
+                    "active_coins_count": len(active_coins),
+                    "trading_candidates_count": len(_trading_coins) if _trading_coins else len(active_coins),
+                    "spread_cache_count": len(_spreads),
+                    "max_leverage_cache_count": len(_max_leverage_cache),
+                    "mexc_tick_cache_count": len(_mexc_tick_cache),
+                    "account_cache_age": round(time.time() - account_cache_ts, 3) if account_cache_ts else None,
+                    "positions_cache_age": round(time.time() - positions_cache_ts, 3) if positions_cache_ts else None,
+                },
                 "trading_coins": _trading_coins,
                 "paper2_trading_coins": _paper2_trading_coins,
                 "paper3_trading_coins": _paper3_trading_coins,
@@ -3089,6 +3216,10 @@ async def update_cache_async_v2():
     coins_loaded = False
     last_coin_refresh = 0.0
     coin_refresh_interval = 86400
+    account_cache = {"equity": 0, "balance": 0, "available": 0, "day_pnl": 0}
+    account_cache_ts = 0.0
+    positions_cache = None
+    positions_cache_ts = 0.0
 
     while True:
         try:
@@ -3101,22 +3232,39 @@ async def update_cache_async_v2():
 
             active_coins = _filtered_market_coins(coins)
             _market_ws_set_symbols(active_coins)
-            mexc_prices, binance_prices, account_raw, raw_positions = await asyncio.gather(
+            tasks = [
                 fetch_mexc_prices_async(active_coins),
                 fetch_binance_prices_dashboard_async(active_coins),
-                get_account_asset_async(),
-                get_open_positions_async(),
-            )
+            ]
+            fetch_account = t0 - account_cache_ts >= SLOW_ACCOUNT_REFRESH_INTERVAL
+            fetch_positions = t0 - positions_cache_ts >= SLOW_POSITIONS_REFRESH_INTERVAL
+            if fetch_account:
+                tasks.append(get_account_asset_async())
+            if fetch_positions:
+                tasks.append(get_open_positions_async())
+            results = await asyncio.gather(*tasks)
+            mexc_prices, binance_prices = results[0], results[1]
+            idx = 2
+            account_raw = None
+            if fetch_account:
+                account_raw = results[idx]
+                idx += 1
+            raw_positions = positions_cache
+            if fetch_positions:
+                raw_positions = results[idx]
+                positions_cache = raw_positions
+                positions_cache_ts = t0
 
-            account = {"equity": 0, "balance": 0, "available": 0, "day_pnl": 0}
             if account_raw and account_raw.get("success"):
                 d = account_raw["data"]
-                account = {
+                account_cache = {
                     "equity": float(d.get("equity", 0)),
                     "balance": float(d.get("cashBalance", 0)),
                     "available": float(d.get("availableBalance", 0)),
                     "day_pnl": float(d.get("unrealized", 0)),
                 }
+                account_cache_ts = t0
+            account = dict(account_cache)
 
             positions_data = []
             total_pnl = 0.0
@@ -3163,6 +3311,9 @@ async def update_cache_async_v2():
             coins_data = []
             spread_priority: list[str] = []
             selected_real = {_canonical(c).upper() for c in _trading_coins}
+            priority_symbols = set(selected_real)
+            priority_symbols.update(_canonical(c).upper() for c in pos_set)
+            priority_symbols.update(_canonical(p["coin"]).upper() for p in _pending_real_opens)
             for coin in active_coins:
                 b = binance_prices.get(f"{_canonical(coin)}USDT")
                 m = mexc_prices.get(coin)
@@ -3170,7 +3321,7 @@ async def update_cache_async_v2():
                     dev_val = _price_deviation(coin, m, b) * 100
                     deviation = round(dev_val, 3)
                     in_pos = coin in pos_set
-                    if abs(dev_val) >= 0.05 or in_pos or _canonical(coin).upper() in selected_real:
+                    if abs(dev_val) >= 0.05 or in_pos or _canonical(coin).upper() in priority_symbols:
                         spread_priority.append(coin)
                     _price_history.setdefault(coin, deque(maxlen=MAX_HISTORY)).append({
                         "ts": now_ts,
@@ -3198,8 +3349,8 @@ async def update_cache_async_v2():
 
             global _spread_cycle
             _spread_cycle += 1
-            spread_budget = 20
-            if len(spread_priority) < spread_budget and active_coins:
+            spread_budget = 6 if priority_symbols else 20
+            if not priority_symbols and len(spread_priority) < spread_budget and active_coins:
                 n = len(active_coins)
                 start = (_spread_cycle * spread_budget) % n
                 for i in range(spread_budget - len(spread_priority)):
@@ -3209,7 +3360,9 @@ async def update_cache_async_v2():
             spread_priority = [
                 c for c in dict.fromkeys(spread_priority)
                 if now_ts - _spread_updated_at.get(c, 0) >= SPREAD_REFRESH_INTERVAL
-            ][:spread_budget]
+            ]
+            spread_priority.sort(key=lambda c: 0 if _canonical(c).upper() == "GRAM" else 1)
+            spread_priority = spread_priority[:spread_budget]
             if spread_priority:
                 spread_results = await asyncio.gather(
                     *(get_orderbook_summary_async(f"{c}_USDT") for c in spread_priority),
@@ -3242,6 +3395,16 @@ async def update_cache_async_v2():
                 "losses": _trade_stats["losses"],
                 "coins": coins_data,
                 "mexc_prices": mexc_prices,
+                "debug": {
+                    "binance_book": _binance_book_debug("GRAMUSDT"),
+                    "active_coins_count": len(active_coins),
+                    "trading_candidates_count": len(_trading_coins) if _trading_coins else len(active_coins),
+                    "spread_cache_count": len(_spreads),
+                    "max_leverage_cache_count": len(_max_leverage_cache),
+                    "mexc_tick_cache_count": len(_mexc_tick_cache),
+                    "account_cache_age": round(time.time() - account_cache_ts, 3) if account_cache_ts else None,
+                    "positions_cache_age": round(time.time() - positions_cache_ts, 3) if positions_cache_ts else None,
+                },
                 "trading_coins": _trading_coins,
                 "paper2_trading_coins": _paper2_trading_coins,
                 "paper3_trading_coins": _paper3_trading_coins,
@@ -3537,6 +3700,20 @@ async def api_clear_bans(req: Request):
         _cache["real_strategy"]["auto_bans"] = []
     print(f"[BANS] Manual clear scope={scope} pair={pair or '*'} cleared={cleared}")
     return JSONResponse({"success": True, "scope": scope, "pair": pair, "cleared": cleared})
+
+
+@app.get("/api/debug/market")
+async def api_debug_market():
+    return JSONResponse({
+        "binance_book": _binance_book_debug("GRAMUSDT"),
+        "binance_books_count": len(_binance_books),
+        "binance_prices_count": len(_binance_ws_prices),
+        "mexc_prices_count": len(_mexc_ws_prices),
+        "spread_cache_count": len(_spreads),
+        "max_leverage_cache_count": len(_max_leverage_cache),
+        "mexc_tick_cache_count": len(_mexc_tick_cache),
+        "ws_symbols": list(_ws_symbols_snapshot()),
+    })
 
 
 @app.get("/api/settings")

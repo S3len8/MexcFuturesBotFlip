@@ -237,3 +237,26 @@ Change:
 - Live auto-bans now use only real trades closed after the current program start.
 - Paper2 auto-bans now use only Paper2 trades closed after the current program start.
 - Old historical trades can still be shown in history and used elsewhere, but they no longer recreate auto-bans after a restart.
+
+## 2026-07-08 23:22:58 +03:00
+
+Binance bookTicker diagnostics and live-loop speed improvements added.
+
+Diagnostics:
+
+- Binance WebSocket connect logs now state whether `GRAMUSDT` is present in the subscribed `bookTicker` stream URL.
+- When a GRAM entry is skipped because Binance bid/ask is unavailable, the log now includes:
+  - age of the last `GRAMUSDT` bookTicker update,
+  - total Binance bookTicker cache size,
+  - whether `GRAMUSDT` is in the current stream URL,
+  - last Binance reconnect time and reason.
+- `/api/debug/market` exposes the same market debug state for dashboard/debug checks.
+
+Speed changes:
+
+- Live trading checks only selected trading coins plus open/pending positions instead of sorting/checking the whole market.
+- If selected trading coins exist while live trading is enabled, market data is limited to selected/open/pending coins.
+- GRAM is prioritized first in the live signal pass and in spread refresh priority.
+- Live auto-ban recalculation is throttled to once every 10 seconds.
+- MEXC tick size and max leverage are cached to reduce repeated contract/leverage lookups.
+- Account data uses a short cache instead of being fetched on every cache loop.
