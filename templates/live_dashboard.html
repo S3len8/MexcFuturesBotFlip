@@ -442,6 +442,9 @@ td.open-status.closed { background: rgba(156,163,175,0.15); color: #9CA3AF; }
   <button class="coins-btn" id="coinsBtn">
     <span>🪙</span> <span id="coinsLabel">All</span>
   </button>
+  <button class="coins-btn" id="clearRealBansBtn" title="Clear live ban queue">
+    <span>Clear Bans</span>
+  </button>
   <button class="settings-btn" id="settingsBtn">
     <span>⚙</span>
   </button>
@@ -691,6 +694,9 @@ td.open-status.closed { background: rgba(156,163,175,0.15); color: #9CA3AF; }
     <button class="emergency-btn" id="paper2ResetBtn" style="background:#374151;border-color:#6B7280;padding:10px 16px">
       <span>в†є</span> Reset
     </button>
+    <button class="coins-btn" id="paper2ClearBansBtn" title="Clear Paper2 optimizer bans">
+      <span>Clear Bans</span>
+    </button>
     <a href="/api/paper2/trades/csv" download style="background:#1F2937;color:#F3F4F6;border:1px solid #374151;padding:10px 14px;border-radius:6px;font-size:12px;font-weight:600;text-decoration:none;font-family:'Inter',sans-serif;cursor:pointer">CSV</a>
   </div>
 </div>
@@ -783,6 +789,9 @@ td.open-status.closed { background: rgba(156,163,175,0.15); color: #9CA3AF; }
     </button>
     <button class="emergency-btn" id="paper3ResetBtn" style="background:#374151;border-color:#6B7280;padding:10px 16px">
       <span>↻</span> Reset
+    </button>
+    <button class="coins-btn" id="paper3ClearBansBtn" title="Clear Paper3 stop cooldowns">
+      <span>Clear Cooldowns</span>
     </button>
     <a href="/api/paper3/trades/csv" download style="background:#1F2937;color:#F3F4F6;border:1px solid #374151;padding:10px 14px;border-radius:6px;font-size:12px;font-weight:600;text-decoration:none;font-family:'Inter',sans-serif;cursor:pointer">CSV</a>
   </div>
@@ -1054,6 +1063,9 @@ async function fetchData() {
     // Trading coins label
     const tc = d.trading_coins;
     document.getElementById('coinsLabel').textContent = tc && tc.length ? tc.length : 'All';
+    const realBans = (d.real_strategy && d.real_strategy.auto_bans) || [];
+    const clearRealBansBtn = document.getElementById('clearRealBansBtn');
+    if (clearRealBansBtn) clearRealBansBtn.textContent = 'Clear Bans (' + realBans.length + ')';
     window._lastSettings = d.settings || {};
 
     // Active positions grid
@@ -1236,6 +1248,21 @@ async function renderTradeHistory() {
 }
 
 // Trading start/stop
+async function clearBanQueue(scope) {
+  const names = { real: 'live bans', paper2: 'Paper2 bans', paper3: 'Paper3 cooldowns', all: 'all bans' };
+  if (!confirm('Clear ' + (names[scope] || 'bans') + '?')) return;
+  try {
+    const r = await fetch('/api/bans/clear', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ scope }),
+    });
+    const d = await r.json();
+    if (d.success) fetchData();
+    else alert(d.error || 'Clear failed');
+  } catch (e) { alert('Clear failed: ' + e); }
+}
+
 document.getElementById('tradingBtn').addEventListener('click', async () => {
   const wasActive = document.getElementById('tradingBtn').classList.contains('active');
   const endpoint = wasActive ? '/api/trading/stop' : '/api/trading/start';
@@ -1245,6 +1272,8 @@ document.getElementById('tradingBtn').addEventListener('click', async () => {
     if (d.success) fetchData();
   } catch (e) { console.error(e); }
 });
+
+document.getElementById('clearRealBansBtn').addEventListener('click', () => clearBanQueue('real'));
 
 // Emergency stop
 document.getElementById('emergencyBtn').addEventListener('click', () => {
@@ -1476,6 +1505,8 @@ fetchData = async function() {
     const p2Bans = (paper2.optimizer && paper2.optimizer.auto_bans) || [];
     const p2OptimizerSub = document.getElementById('p2OptimizerSub');
     if (p2OptimizerSub) p2OptimizerSub.textContent = 'optimizer: ' + p2Bans.length + ' bans';
+    const p2ClearBtn = document.getElementById('paper2ClearBansBtn');
+    if (p2ClearBtn) p2ClearBtn.textContent = 'Clear Bans (' + p2Bans.length + ')';
     const paper2PnL = (paper2.equity || 0) - (paper2.initial_balance || 20);
     const paper2PnLEl = document.getElementById('paper2PnL');
     paper2PnLEl.textContent = (paper2PnL >= 0 ? '+' : '') + '$' + (Math.abs(paper2PnL) < 0.01 ? Number(paper2PnL).toFixed(4) : fmt(paper2PnL, 2));
@@ -1510,6 +1541,8 @@ fetchData = async function() {
       document.getElementById('p3StopValue').textContent = ((paper3.settings && paper3.settings.stop_against_pct) || 0.12) + '%';
       const p3Cooldowns = (paper3.experiment && paper3.experiment.stop_cooldowns) || [];
       document.getElementById('p3ExperimentSub').textContent = 'cooldowns: ' + p3Cooldowns.length;
+      const p3ClearBtn = document.getElementById('paper3ClearBansBtn');
+      if (p3ClearBtn) p3ClearBtn.textContent = 'Clear Cooldowns (' + p3Cooldowns.length + ')';
       const paper3PnL = (paper3.equity || 0) - (paper3.initial_balance || 20);
       const paper3PnLEl = document.getElementById('paper3PnL');
       paper3PnLEl.textContent = (paper3PnL >= 0 ? '+' : '') + '$' + (Math.abs(paper3PnL) < 0.01 ? Number(paper3PnL).toFixed(4) : fmt(paper3PnL, 2));
@@ -1697,6 +1730,8 @@ document.getElementById('paper2ResetBtn').addEventListener('click', async () => 
   } catch (e) { console.error(e); }
 });
 
+document.getElementById('paper2ClearBansBtn').addEventListener('click', () => clearBanQueue('paper2'));
+
 document.getElementById('paper2CoinsBtn').addEventListener('click', () => {
   openCoinsModal('/api/paper2/trading_coins', 'paper2CoinsLabel');
 });
@@ -1718,6 +1753,8 @@ document.getElementById('paper3ResetBtn').addEventListener('click', async () => 
     if (d.success) fetchData();
   } catch (e) { console.error(e); }
 });
+
+document.getElementById('paper3ClearBansBtn').addEventListener('click', () => clearBanQueue('paper3'));
 
 document.getElementById('paper3CoinsBtn').addEventListener('click', () => {
   openCoinsModal('/api/paper3/trading_coins', 'paper3CoinsLabel');

@@ -1,0 +1,132 @@
+# Strategy Change Log
+
+## 2026-07-08 13:25:33 +03:00
+
+Initial strategy log file. Old entries must be preserved; future strategy changes should be appended as new dated sections.
+
+Current live/paper strategy summary:
+
+- Core idea: compare MEXC futures price against Binance futures price and trade the lag/inefficiency on MEXC while zero fee is available.
+- Working symbols: `GRAM`, `ASTER`, `TAO`, `BCH`.
+- Priority order: `GRAM`, `ASTER`, `TAO`, `BCH`.
+- Direction:
+  - Open `LONG` on MEXC when Binance executable price is sufficiently above MEXC executable price.
+  - Open `SHORT` on MEXC when MEXC executable price is sufficiently above Binance executable price.
+- Entry uses executable prices:
+  - `LONG`: compare Binance `bid` against MEXC `ask`.
+  - `SHORT`: compare MEXC `bid` against Binance `ask`.
+- Entry thresholds:
+  - `GRAM`: `0.03%`
+  - `ASTER`: `0.03%`
+  - `TAO`: `0.08%`
+  - `BCH`: `0.10%`
+- `GRAM` tick-size handling:
+  - MEXC tick: `0.0001`
+  - Binance tick: `0.001`
+  - For signal comparison and convergence checks, `GRAM` prices are normalized to the common tick `0.001`.
+  - Example: MEXC `1.7345` and Binance `1.735` are treated as the same comparable price level.
+  - Actual MEXC order execution still uses the precise MEXC bid/ask.
+- Convergence exit:
+  - Close when absolute normalized deviation is below `0.02%`.
+  - The live bot also checks executable exit and avoids closing convergence exits that are below the configured minimum PnL threshold.
+- Position timeouts:
+  - `TAO`: `35s`
+  - `GRAM`: `45s`
+  - `BCH`: `60s`
+  - `ASTER`: `75s`
+- Risk/session controls:
+  - Leverage target: `50x`
+  - Base margin: `50%` of equity, capped by settings.
+  - Fee kill-switch: stop live trading if any non-zero MEXC fee is detected.
+  - Session order limit: `12000`
+  - Hourly order limit: `360`
+  - Per-symbol signal cooldown: `20s`
+
+## 2026-07-08 13:33:24 +03:00
+
+Convergence exit adjusted after observing an active `GRAM` position where MEXC and Binance prices had already matched on the shared `0.001` comparison tick.
+
+Change:
+
+- `REAL_MIN_CONVERGENCE_PNL_PCT` changed from `0.0` to `-0.02`.
+- The bot may now close a convergence exit even if executable exit PnL is slightly negative, down to `-0.02%`.
+- Reason: with different bid/ask and tick sizes, a position can be converged on the normalized Binance/MEXC price grid while still showing a tiny executable loss. Holding such a position after tick-equal convergence is not aligned with the strategy.
+- Larger adverse moves are still handled by `gram-soft`, `soft-stop`, and `fast-stop`.
+
+## 2026-07-08 13:50:28 +03:00
+
+Convergence changed from generic ticker/mid comparison to side-aware executable orderbook comparison.
+
+Reason:
+
+- For an active `SHORT`, the relevant MEXC exit price is MEXC `ask`, because the bot buys back to close.
+- For an active `LONG`, the relevant MEXC exit price is MEXC `bid`, because the bot sells to close.
+- Screenshots showed `GRAM` prices visually converged on the shared `0.001` tick while MEXC bid/ask were lower than Binance bid/ask. For a `SHORT`, this means the MEXC overpricing edge is gone or reversed, so the bot should not wait for generic last/mid equality.
+
+New convergence price rules:
+
+- `LONG`: convergence is ready when normalized `MEXC bid` is within `0.02%` of, or above, normalized `Binance bid`.
+- `SHORT`: convergence is ready when normalized `MEXC ask` is within `0.02%` of, or below, normalized `Binance ask`.
+- `GRAM` still uses the shared comparison tick `0.001`.
+- The executable PnL guard still allows convergence only if PnL is not worse than `-0.02%`.
+
+## 2026-07-08 15:41:24 +03:00
+
+Manual ban queue clearing added.
+
+Change:
+
+- Added a manual control to clear temporary strategy bans without resetting accounts or deleting trade history.
+- Live real trading can clear `real` auto-bans.
+- Paper2 can clear optimizer auto-bans.
+- Paper3 can clear stop-cooldowns.
+- This does not change entry thresholds, convergence logic, open positions, balances, or historical trades.
+- Purpose: allow manual operator review and recovery when a symbol/side ban is no longer useful, while preserving the underlying automatic risk controls.
+
+## 2026-07-08 15:47:45 +03:00
+
+Manual ban clearing now suppresses immediate re-ban for the same reason.
+
+Reason:
+
+- Clearing the live ban queue alone was not enough, because the optimizer immediately recalculated bans from the same recent trade history.
+- Example: `GRAM:LONG` with `recent pnl -1.09` could be cleared and then recreated again on the next cache/trading cycle.
+
+Change:
+
+- When a live or Paper2 ban is manually cleared, the bot remembers the cleared `symbol:side` and exact ban reason for the standard ban window.
+- During that window, the same `symbol:side` will not be auto-banned again for the exact same reason.
+- A different reason can still create a new ban.
+- Paper3 cooldown clearing remains a direct cooldown reset, because Paper3 cooldowns are event-based and are not recalculated from historical stats every cycle.
+
+## 2026-07-08 15:55:24 +03:00
+
+Binance bid/ask fallback added for live entry and convergence.
+
+Reason:
+
+- Live logs showed `SKIP GRAM: Binance bid/ask unavailable`.
+- Binance REST `bookTicker` confirms `GRAMUSDT` has active bid/ask, so the issue is a temporary empty/stale websocket book cache rather than a wrong symbol.
+
+Change:
+
+- The bot still prefers Binance websocket `bookTicker` for speed.
+- If websocket bid/ask is missing, live trading now falls back to Binance REST `/fapi/v1/ticker/bookTicker`.
+- The fallback updates the same Binance book cache used by entry and convergence checks.
+- Entry and convergence formulas are unchanged; only the data source fallback changed.
+
+## 2026-07-08 16:02:00 +03:00
+
+Binance REST bid/ask fallback reverted. Market data must be WebSocket-only.
+
+Reason:
+
+- Project requirement: the trading bot should use WebSocket market data only.
+- REST fallback for Binance `bookTicker` was removed even though it solved temporary empty cache skips, because it violates the WebSocket-only strategy rule.
+
+Change:
+
+- Live entry now uses only Binance websocket `bookTicker` cache.
+- Live convergence now uses only Binance websocket `bookTicker` cache.
+- If Binance bid/ask is unavailable in the websocket cache, the bot skips the entry instead of using REST.
+- Next improvement should focus on websocket reliability, subscription checks, reconnects, and cache diagnostics, not REST fallback.

@@ -50,13 +50,16 @@ STALE_TIMEOUT = 60
 MAX_MEXC_TICK_SPREAD_PCT = 0.09
 MAX_SPREAD_PCT = MAX_MEXC_TICK_SPREAD_PCT
 ENTRY_COMPARE_DECIMALS = 5
+PRICE_TICKS = {
+    "GRAM": {"mexc": 0.0001, "binance": 0.001},
+}
 SPREAD_REFRESH_INTERVAL = 10
 ORDERBOOK_MIN_FILL_RATIO = 1.05
 ORDERBOOK_PREFLIGHT_MAX_AGE = 0.5
 ORDERBOOK_ENTRY_LEVELS = 2
 REAL_ENTRY_EDGE_BUFFER_PCT = 0
 REAL_GRAM_SHORT_EDGE_BUFFER_PCT = 0
-REAL_MIN_CONVERGENCE_PNL_PCT = 0.0
+REAL_MIN_CONVERGENCE_PNL_PCT = -0.02
 FAST_GUARD_INTERVAL = 0.2
 REAL_FAST_STOP_PCT = 0.07
 REAL_GRAM_FAST_STOP_PCT = 0.06
@@ -262,6 +265,52 @@ def _canonical(name: str) -> str:
 def _mexc_name(name: str) -> str:
     return MEXC_NAME.get(name, name)
 
+
+def _exchange_tick(coin: str, exchange: str) -> float:
+    ticks = PRICE_TICKS.get(_canonical(coin).upper(), {})
+    return float(ticks.get(exchange, 0.0) or 0.0)
+
+
+def _common_compare_tick(coin: str) -> float:
+    return max(_exchange_tick(coin, "mexc"), _exchange_tick(coin, "binance"))
+
+
+def _round_to_tick(price: float | int | None, tick: float) -> float:
+    if price is None:
+        return 0.0
+    value = float(price)
+    if tick <= 0:
+        return value
+    return math.floor((value / tick) + 0.5) * tick
+
+
+def _comparison_price(coin: str, price: float | int | None, exchange: str) -> float:
+    tick = _common_compare_tick(coin)
+    if tick <= 0:
+        return float(price or 0.0)
+    return _round_to_tick(price, tick)
+
+
+def _price_deviation(coin: str, mexc_price: float | int | None,
+                     binance_price: float | int | None) -> float:
+    m = _comparison_price(coin, mexc_price, "mexc")
+    b = _comparison_price(coin, binance_price, "binance")
+    if not m or not b:
+        return 0.0
+    return (b - m) / m
+
+
+def _entry_edge_pct(coin: str, side_label: str,
+                    mexc_price: float, binance_price: float) -> float:
+    m = _comparison_price(coin, mexc_price, "mexc")
+    b = _comparison_price(coin, binance_price, "binance")
+    if not m or not b:
+        return 0.0
+    if side_label == "LONG":
+        return (b / m - 1) * 100
+    return (m / b - 1) * 100
+
+
 def load_coins():
     raw = get_zero_fee_symbols()
     all_coins = sorted([s.replace("_USDT", "") for s in raw], key=lambda x: x)
@@ -444,6 +493,8 @@ _paper2_last_signal_time: dict[str, float] = {}
 _paper3_last_signal_time: dict[str, float] = {}
 _real_auto_bans: dict[str, dict] = {}
 _paper2_auto_bans: dict[str, dict] = {}
+_real_manual_ban_clears: dict[str, dict] = {}
+_paper2_manual_ban_clears: dict[str, dict] = {}
 _paper3_stop_cooldowns: dict[str, dict] = {}
 _paper3_trailing_peaks: dict[str, float] = {}
 _paper_daily_trades = 0
@@ -590,7 +641,7 @@ def _strategy_coin_sort_key(coin: str, mexc: dict, binance: dict) -> tuple[float
     b_price = binance.get(f"{canonical}USDT")
     strength = 0.0
     if m_price and b_price and threshold > 0:
-        strength = abs((b_price - m_price) / m_price) / threshold
+        strength = abs(_price_deviation(coin, m_price, b_price)) / threshold
     return (priority, -strength, coin)
 
 
@@ -989,10 +1040,24 @@ def _real_cleanup_bans(now_ts: float | None = None):
         _real_auto_bans.pop(key, None)
 
 
+def _ban_was_manually_cleared(clears: dict[str, dict], key: str, reason: str,
+                              now_ts: float | None = None) -> bool:
+    now_ts = time.time() if now_ts is None else now_ts
+    expired = [k for k, item in clears.items() if item.get("until", 0) <= now_ts]
+    for expired_key in expired:
+        clears.pop(expired_key, None)
+    item = clears.get(key)
+    if not item:
+        return False
+    return item.get("reason") == reason
+
+
 def _real_ban_pair(symbol: str, side: str, reason: str, now_ts: float | None = None):
     now_ts = time.time() if now_ts is None else now_ts
     key = _real_pair_key(symbol, side)
     until = now_ts + PAPER2_OPTIMIZER["ban_minutes"] * 60
+    if _ban_was_manually_cleared(_real_manual_ban_clears, key, reason, now_ts):
+        return
     current = _real_auto_bans.get(key)
     if current and current.get("until", 0) >= until - 1:
         return
@@ -1089,7 +1154,7 @@ def _real_strategy_sort_key(coin: str, mexc: dict, binance: dict) -> tuple[float
     b_price = binance.get(f"{canonical}USDT")
     if not m_price or not b_price or threshold <= 0:
         return (0.0, 0.0, coin)
-    deviation = (b_price - m_price) / m_price
+    deviation = _price_deviation(coin, m_price, b_price)
     side = "LONG" if deviation > 0 else "SHORT"
     spread_pct = _spreads.get(coin, {}).get("spread_pct") if isinstance(_spreads.get(coin), dict) else None
     score, _ = _real_candidate_score(coin, side, abs(deviation), threshold, spread_pct)
@@ -1144,6 +1209,31 @@ async def _real_executable_change_pct_async(coin: str, entry_price: float, side:
     if side == "LONG":
         return (executable_exit - entry_price) / entry_price * 100, executable_exit
     return (entry_price - executable_exit) / entry_price * 100, executable_exit
+
+
+async def _real_convergence_state_async(coin: str, side: str,
+                                        fallback_mexc_price: float | None,
+                                        fallback_binance_price: float | None) -> tuple[bool, float]:
+    ob = await _fresh_orderbook_summary_async(coin, max_age=0.5)
+    binance_bid, binance_ask = _binance_bid_ask(f"{_canonical(coin)}USDT")
+    side = (side or "").upper()
+
+    if side == "LONG" and ob and binance_bid:
+        mexc_bid = _comparison_price(coin, ob.get("bid"), "mexc")
+        binance_bid_cmp = _comparison_price(coin, binance_bid, "binance")
+        if mexc_bid and binance_bid_cmp:
+            remaining_gap = (binance_bid_cmp - mexc_bid) / mexc_bid
+            return remaining_gap <= CLOSE_THRESHOLD, remaining_gap * 100
+
+    if side == "SHORT" and ob and binance_ask:
+        mexc_ask = _comparison_price(coin, ob.get("ask"), "mexc")
+        binance_ask_cmp = _comparison_price(coin, binance_ask, "binance")
+        if mexc_ask and binance_ask_cmp:
+            remaining_gap = (mexc_ask - binance_ask_cmp) / binance_ask_cmp
+            return remaining_gap <= CLOSE_THRESHOLD, remaining_gap * 100
+
+    deviation = _price_deviation(coin, fallback_mexc_price, fallback_binance_price)
+    return abs(deviation) < CLOSE_THRESHOLD, deviation * 100
 
 
 def _mexc_tick_size(symbol: str) -> float:
@@ -1505,7 +1595,7 @@ async def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[
             missing_prices += 1
             continue
 
-        deviation = (b_price - m_price) / m_price if b_price else 0
+        deviation = _price_deviation(coin, m_price, b_price) if b_price else 0
         dev_pct = deviation * 100
         in_pos = coin in pos_set
         if coin in pending_open_coins:
@@ -1535,9 +1625,10 @@ async def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[
                     tp_sl_reason = f"stop-loss {change_pct:.1f}%"
                 elif change_pct >= 5.0:
                     tp_sl_reason = f"take-profit {change_pct:.1f}%"
+            convergence_price_ready, convergence_gap_pct = await _real_convergence_state_async(coin, side, m_price, b_price)
             conv_ready = (
                 bool(b_price)
-                and abs(deviation) < CLOSE_THRESHOLD
+                and convergence_price_ready
                 and change_pct >= REAL_MIN_CONVERGENCE_PNL_PCT
             )
 
@@ -1546,7 +1637,7 @@ async def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[
                 await _do_close_async(coin, m_price, b_price, tp_sl_reason)
             elif conv_ready or stale_ready:
                 reason = "convergence" if conv_ready else f"stale {age:.0f}s"
-                print(f"[EXIT] {coin}: dev={dev_pct:+.4f}% age={age:.0f}s MEXC={m_price} BINANCE={b_price} -> {reason}")
+                print(f"[EXIT] {coin}: gap={convergence_gap_pct:+.4f}% dev={dev_pct:+.4f}% age={age:.0f}s MEXC={m_price} BINANCE={b_price} -> {reason}")
                 await _do_close_async(coin, m_price, b_price, reason)
 
         threshold = ENTRY_THRESHOLDS.get(_canonical(coin).upper(), DEFAULT_ENTRY_THRESHOLD)
@@ -1572,9 +1663,13 @@ async def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[
 
             mexc_ask = float(ob["ask"])
             mexc_bid = float(ob["bid"])
-            mexc_internal_ratio = mexc_ask / mexc_bid
-            long_ratio = binance_bid / mexc_ask
-            short_ratio = mexc_bid / binance_ask
+            mexc_ask_cmp = _comparison_price(coin, mexc_ask, "mexc")
+            mexc_bid_cmp = _comparison_price(coin, mexc_bid, "mexc")
+            binance_bid_cmp = _comparison_price(coin, binance_bid, "binance")
+            binance_ask_cmp = _comparison_price(coin, binance_ask, "binance")
+            mexc_internal_ratio = mexc_ask_cmp / mexc_bid_cmp if mexc_bid_cmp else 0
+            long_ratio = binance_bid_cmp / mexc_ask_cmp if mexc_ask_cmp else 0
+            short_ratio = mexc_bid_cmp / binance_ask_cmp if binance_ask_cmp else 0
             long_edge_pct = (long_ratio - 1) * 100
             short_edge_pct = (short_ratio - 1) * 100
             mexc_internal_ratio_cmp = _ceil_for_entry_compare(mexc_internal_ratio)
@@ -2138,6 +2233,8 @@ def _paper2_ban_pair(symbol: str, side: str, reason: str, now_ts: float | None =
     now_ts = time.time() if now_ts is None else now_ts
     key = _paper2_pair_key(symbol, side)
     until = now_ts + PAPER2_OPTIMIZER["ban_minutes"] * 60
+    if _ban_was_manually_cleared(_paper2_manual_ban_clears, key, reason, now_ts):
+        return
     current = _paper2_auto_bans.get(key)
     if current and current.get("until", 0) >= until - 1:
         return
@@ -2229,6 +2326,41 @@ def _paper3_pair_key(symbol: str, side: str) -> str:
     return f"{_canonical(symbol).upper()}:{side.upper()}"
 
 
+def _clear_ban_queue(scope: str = "all", pair: str | None = None) -> dict:
+    scope = (scope or "all").strip().lower()
+    pair_key = pair.strip().upper() if pair else None
+    cleared: dict[str, int] = {}
+
+    def clear_from(name: str, queue: dict, clears: dict[str, dict] | None = None) -> None:
+        now_ts = time.time()
+        suppress_until = now_ts + PAPER2_OPTIMIZER["ban_minutes"] * 60
+        items = list(queue.items())
+        if pair_key:
+            items = [(key, item) for key, item in items if key == pair_key]
+        if clears is not None:
+            for key, item in items:
+                clears[key] = {
+                    "reason": item.get("reason", ""),
+                    "until": suppress_until,
+                    "cleared_at": now_ts,
+                }
+        if pair_key:
+            removed = 1 if queue.pop(pair_key, None) is not None else 0
+        else:
+            removed = len(queue)
+            queue.clear()
+        cleared[name] = removed
+
+    if scope in {"all", "real", "live"}:
+        clear_from("real", _real_auto_bans, _real_manual_ban_clears)
+    if scope in {"all", "paper2", "optimizer"}:
+        clear_from("paper2", _paper2_auto_bans, _paper2_manual_ban_clears)
+    if scope in {"all", "paper3", "cooldown", "cooldowns"}:
+        clear_from("paper3", _paper3_stop_cooldowns)
+
+    return cleared
+
+
 def _paper3_cleanup_cooldowns(now_ts: float | None = None):
     now_ts = time.time() if now_ts is None else now_ts
     expired = [key for key, item in _paper3_stop_cooldowns.items() if item.get("until", 0) <= now_ts]
@@ -2315,8 +2447,8 @@ def _paper_cache_payload(account: PaperAccount, enabled: bool, settings: dict, m
                 "volume": t.volume,
                 "entry_binance_price": t.entry_binance_price,
                 "exit_binance_price": t.exit_binance_price,
-                "entry_deviation_pct": round((t.entry_binance_price - t.entry_price) / t.entry_price * 100, 4) if t.entry_binance_price and t.entry_price else None,
-                "exit_deviation_pct": round((t.exit_binance_price - t.exit_price) / t.exit_price * 100, 4) if t.exit_binance_price and t.exit_price else None,
+                "entry_deviation_pct": round(_price_deviation(t.symbol, t.entry_price, t.entry_binance_price) * 100, 4) if t.entry_binance_price and t.entry_price else None,
+                "exit_deviation_pct": round(_price_deviation(t.symbol, t.exit_price, t.exit_binance_price) * 100, 4) if t.exit_binance_price and t.exit_price else None,
                 "entry_fee": 0.0,
                 "exit_fee": 0.0,
                 "total_fee": 0.0,
@@ -2414,7 +2546,7 @@ def _run_paper_strategy(
                     trailing_peaks.pop(coin, None)
                     closed_this_cycle.add(coin)
                     continue
-        dev = abs((b - m) / m) if b else None
+        dev = abs(_price_deviation(coin, m, b)) if b else None
         if dev is not None and dev < CLOSE_THRESHOLD:
             print(f"[{label}] CLOSE {coin} - convergence | dev={dev*100:.4f}%")
             account.close_position(coin, m, "convergence", exit_binance_price=b)
@@ -2467,7 +2599,7 @@ def _run_paper_strategy(
             continue
 
         threshold = ENTRY_THRESHOLDS.get(_canonical(coin).upper(), DEFAULT_ENTRY_THRESHOLD)
-        deviation = (b - m) / m
+        deviation = _price_deviation(coin, m, b)
         if abs(deviation) < threshold:
             continue
         side_label = "LONG" if deviation >= threshold else "SHORT"
@@ -2762,7 +2894,7 @@ async def update_cache_async():
                 b = binance_prices.get(f"{_canonical(coin)}USDT")
                 m = mexc_prices.get(coin)
                 if b and m:
-                    dev_val = (b - m) / m * 100
+                    dev_val = _price_deviation(coin, m, b) * 100
                     deviation = round(dev_val, 3)
                     in_pos = coin in pos_set
                     if abs(dev_val) >= 0.05 or in_pos or _canonical(coin).upper() in selected_real:
@@ -2822,16 +2954,17 @@ async def update_cache_async():
                     update_cache._diag_cycle = 0
                 update_cache._diag_cycle += 1
                 if update_cache._diag_cycle % 5 == 0:
-                    dev_coins = sum(1 for c in active_coins if abs(
-                        ((binance_prices.get(f"{_canonical(c)}USDT") or 0) - (mexc_prices.get(c) or 0)) / (mexc_prices.get(c) or 1)
-                    ) >= DEFAULT_ENTRY_THRESHOLD)
+                    dev_coins = sum(
+                        1 for c in active_coins
+                        if abs(_price_deviation(c, mexc_prices.get(c), binance_prices.get(f"{_canonical(c)}USDT"))) >= DEFAULT_ENTRY_THRESHOLD
+                    )
                     lines = [f"[DIAG] Цикл #{update_cache._diag_cycle}: equity=${account.get('equity', 0):.2f}, "
                              f"dev≥0.1%: {dev_coins}, в позиції: {len(pos_set)}"]
                     if pos_set:
                         for c in sorted(pos_set):
                             mp = mexc_prices.get(c, 0)
                             bp = binance_prices.get(f"{_canonical(c)}USDT", 0)
-                            d = ((bp - mp) / mp * 100) if mp else 0
+                            d = _price_deviation(c, mp, bp) * 100 if mp else 0
                             ot = _position_open_time.get(c, 0)
                             age = time.time() - ot if ot else 0
                             lines.append(f"  {c}: dev={d:+.4f}% age={age:.0f}s MEXC={mp} BINANCE={bp}")
@@ -2977,7 +3110,7 @@ async def update_cache_async_v2():
                 b = binance_prices.get(f"{_canonical(coin)}USDT")
                 m = mexc_prices.get(coin)
                 if b and m:
-                    dev_val = (b - m) / m * 100
+                    dev_val = _price_deviation(coin, m, b) * 100
                     deviation = round(dev_val, 3)
                     in_pos = coin in pos_set
                     if abs(dev_val) >= 0.05 or in_pos or _canonical(coin).upper() in selected_real:
@@ -3330,6 +3463,25 @@ async def api_set_paper3_trading_coins(req: Request):
     return JSONResponse({"success": True, "coins": _paper3_trading_coins})
 
 
+@app.post("/api/bans/clear")
+async def api_clear_bans(req: Request):
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    scope = str(body.get("scope", "all"))
+    pair = body.get("pair")
+    cleared = _clear_ban_queue(scope, pair)
+    if "paper2" in cleared:
+        _cache["paper2"] = _paper_cache_payload(_paper2_account, _paper2_enabled, PAPER2_SETTINGS, {})
+    if "paper3" in cleared:
+        _cache["paper3"] = _paper_cache_payload(_paper3_account, _paper3_enabled, PAPER3_SETTINGS, {})
+    if "real" in cleared and isinstance(_cache.get("real_strategy"), dict):
+        _cache["real_strategy"]["auto_bans"] = []
+    print(f"[BANS] Manual clear scope={scope} pair={pair or '*'} cleared={cleared}")
+    return JSONResponse({"success": True, "scope": scope, "pair": pair, "cleared": cleared})
+
+
 @app.get("/api/settings")
 async def api_get_settings():
     return JSONResponse(_settings)
@@ -3484,8 +3636,8 @@ def _paper_trades_csv_response(account: PaperAccount, filename: str):
         "open_time", "close_time",
     ])
     for t in account.trade_history:
-        entry_deviation = (t.entry_binance_price - t.entry_price) / t.entry_price * 100 if t.entry_binance_price and t.entry_price else ""
-        exit_deviation = (t.exit_binance_price - t.exit_price) / t.exit_price * 100 if t.exit_binance_price and t.exit_price else ""
+        entry_deviation = _price_deviation(t.symbol, t.entry_price, t.entry_binance_price) * 100 if t.entry_binance_price and t.entry_price else ""
+        exit_deviation = _price_deviation(t.symbol, t.exit_price, t.exit_binance_price) * 100 if t.exit_binance_price and t.exit_price else ""
         hold_seconds = (t.close_time - t.open_time) if t.open_time and t.close_time else ""
         w.writerow([
             t.symbol, t.side, t.entry_price, t.exit_price or "",
