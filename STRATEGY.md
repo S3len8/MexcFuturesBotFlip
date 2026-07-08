@@ -130,3 +130,52 @@ Change:
 - Live convergence now uses only Binance websocket `bookTicker` cache.
 - If Binance bid/ask is unavailable in the websocket cache, the bot skips the entry instead of using REST.
 - Next improvement should focus on websocket reliability, subscription checks, reconnects, and cache diagnostics, not REST fallback.
+
+## 2026-07-08 19:42:31 +03:00
+
+GRAM executable tick-edge entry filter added.
+
+Scope:
+
+- This change applies only to `GRAM`.
+- Other symbols keep their existing entry thresholds and behavior.
+- `GRAM` still uses the shared comparison tick `0.001` for Binance/MEXC signal checks.
+
+Reason:
+
+- A visible two-tick difference between exchange ask prices does not always mean two ticks of executable profit.
+- For real entry quality, the strategy must compare the prices the bot can actually trade:
+  - `SHORT`: sell on MEXC at `MEXC bid`, compare against Binance `ask`.
+  - `LONG`: buy on MEXC at `MEXC ask`, compare against Binance `bid`.
+
+New GRAM entry rule:
+
+- `SHORT` is allowed only when `MEXC bid - Binance ask >= 0.001`.
+- `LONG` is allowed only when `Binance bid - MEXC ask >= 0.001`.
+- If the executable edge is below `0.001`, the bot skips the GRAM entry even if the older percent threshold is satisfied.
+
+SHORT example:
+
+```text
+MEXC:    ask 1.569 | bid 1.568
+Binance: ask 1.567 | bid 1.566
+
+SHORT edge = MEXC bid - Binance ask
+           = 1.568 - 1.567
+           = 0.001
+```
+
+This entry is allowed. The visible difference between `MEXC ask 1.569` and `Binance ask 1.567` is `0.002`, but the executable edge is `0.001`, because the short enters by selling at MEXC `bid`, not MEXC `ask`.
+
+LONG example:
+
+```text
+MEXC:    ask 1.567 | bid 1.566
+Binance: ask 1.569 | bid 1.568
+
+LONG edge = Binance bid - MEXC ask
+          = 1.568 - 1.567
+          = 0.001
+```
+
+This entry is allowed. The long enters by buying at MEXC `ask`, so Binance `bid` must be at least one shared GRAM tick higher than the executable MEXC entry price.

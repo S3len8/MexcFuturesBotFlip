@@ -53,6 +53,7 @@ ENTRY_COMPARE_DECIMALS = 5
 PRICE_TICKS = {
     "GRAM": {"mexc": 0.0001, "binance": 0.001},
 }
+GRAM_MIN_EXECUTABLE_EDGE = 0.001
 SPREAD_REFRESH_INTERVAL = 10
 ORDERBOOK_MIN_FILL_RATIO = 1.05
 ORDERBOOK_PREFLIGHT_MAX_AGE = 0.5
@@ -309,6 +310,19 @@ def _entry_edge_pct(coin: str, side_label: str,
     if side_label == "LONG":
         return (b / m - 1) * 100
     return (m / b - 1) * 100
+
+
+def _gram_executable_edge(side_label: str, mexc_bid: float, mexc_ask: float,
+                          binance_bid: float, binance_ask: float) -> float | None:
+    if side_label == "LONG":
+        entry = _comparison_price("GRAM", mexc_ask, "mexc")
+        reference = _comparison_price("GRAM", binance_bid, "binance")
+        return reference - entry if entry and reference else None
+    if side_label == "SHORT":
+        entry = _comparison_price("GRAM", mexc_bid, "mexc")
+        reference = _comparison_price("GRAM", binance_ask, "binance")
+        return entry - reference if entry and reference else None
+    return None
 
 
 def load_coins():
@@ -1692,6 +1706,22 @@ async def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[
                 effective_edge_pct = short_edge_pct_cmp
             else:
                 continue
+
+            if _canonical(coin).upper() == "GRAM":
+                executable_edge = _gram_executable_edge(
+                    side_label,
+                    mexc_bid,
+                    mexc_ask,
+                    binance_bid,
+                    binance_ask,
+                )
+                if executable_edge is None or executable_edge < GRAM_MIN_EXECUTABLE_EDGE - 1e-12:
+                    observed = "n/a" if executable_edge is None else f"{executable_edge:.4f}"
+                    print(
+                        f"[TRADE] SKIP {coin}: executable {side_label} edge "
+                        f"{observed} < {GRAM_MIN_EXECUTABLE_EDGE:.4f}"
+                    )
+                    continue
 
             ban = _real_auto_bans.get(_real_pair_key(coin, side_label))
             if ban and ban.get("until", 0) > now_ts:
