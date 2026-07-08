@@ -133,7 +133,7 @@ Change:
 
 ## 2026-07-08 19:42:31 +03:00
 
-GRAM executable tick-edge entry filter added.
+GRAM executable tick-edge entry filter added. Superseded at `2026-07-08 19:59:27 +03:00` by the stricter two-tick rule below.
 
 Scope:
 
@@ -179,3 +179,61 @@ LONG edge = Binance bid - MEXC ask
 ```
 
 This entry is allowed. The long enters by buying at MEXC `ask`, so Binance `bid` must be at least one shared GRAM tick higher than the executable MEXC entry price.
+
+## 2026-07-08 19:59:27 +03:00
+
+GRAM executable tick-edge entry filter tightened from one shared tick to two shared ticks.
+
+Scope:
+
+- This change applies only to `GRAM`.
+- Other symbols keep their existing entry thresholds and behavior.
+- `GRAM` still uses the shared comparison tick `0.001`; the minimum executable edge is now `0.002`.
+
+New active GRAM entry rule:
+
+- `SHORT` is allowed only when `MEXC bid - Binance ask >= 0.002`.
+- `LONG` is allowed only when `Binance bid - MEXC ask >= 0.002`.
+- If the executable edge is below `0.002`, the bot skips the GRAM entry even if the older percent threshold is satisfied.
+
+SHORT example:
+
+```text
+MEXC:    ask 1.570 | bid 1.569
+Binance: ask 1.567 | bid 1.566
+
+SHORT edge = MEXC bid - Binance ask
+           = 1.569 - 1.567
+           = 0.002
+```
+
+This entry is allowed under the stricter rule. The bot enters short by selling at MEXC `bid`, so the executable MEXC bid must be at least two shared GRAM ticks above Binance `ask`.
+
+LONG example:
+
+```text
+MEXC:    ask 1.567 | bid 1.566
+Binance: ask 1.570 | bid 1.569
+
+LONG edge = Binance bid - MEXC ask
+          = 1.569 - 1.567
+          = 0.002
+```
+
+This entry is allowed under the stricter rule. The bot enters long by buying at MEXC `ask`, so Binance `bid` must be at least two shared GRAM ticks above the executable MEXC entry price.
+
+## 2026-07-08 21:04:45 +03:00
+
+Auto-ban recalculation limited to the current program run.
+
+Reason:
+
+- Manual ban clearing removed active bans, but the optimizer could recreate the same ban from old trade history on the next cycle.
+- Example: `[LIVE][BAN] GRAM:LONG for 45m: recent pnl -1.09` could return even when no new position had opened after the clear/restart.
+
+Change:
+
+- On program start, the bot records the startup time.
+- Live auto-bans now use only real trades closed after the current program start.
+- Paper2 auto-bans now use only Paper2 trades closed after the current program start.
+- Old historical trades can still be shown in history and used elsewhere, but they no longer recreate auto-bans after a restart.

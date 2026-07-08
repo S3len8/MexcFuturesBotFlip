@@ -36,6 +36,7 @@ from bot.paper_trading import PaperAccount, MARGIN_PER_TRADE, LEVERAGE, INITIAL_
 logger = get_logger(__name__)
 print = functools.partial(log_print, logger)
 
+APP_STARTED_AT = time.time()
 BINANCE_API = "https://fapi.binance.com"
 POLL_INTERVAL = 1.0
 ENTRY_THRESHOLDS = {
@@ -53,7 +54,7 @@ ENTRY_COMPARE_DECIMALS = 5
 PRICE_TICKS = {
     "GRAM": {"mexc": 0.0001, "binance": 0.001},
 }
-GRAM_MIN_EXECUTABLE_EDGE = 0.001
+GRAM_MIN_EXECUTABLE_EDGE = 0.002
 SPREAD_REFRESH_INTERVAL = 10
 ORDERBOOK_MIN_FILL_RATIO = 1.05
 ORDERBOOK_PREFLIGHT_MAX_AGE = 0.5
@@ -1047,6 +1048,26 @@ def _real_pair_key(symbol: str, side: str) -> str:
     return f"{_canonical(symbol).upper()}:{side.upper()}"
 
 
+def _timestamp_value(value) -> float:
+    if not value:
+        return 0.0
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, datetime):
+        return value.timestamp()
+    if isinstance(value, str):
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
+            try:
+                return datetime.strptime(value.split(".")[0], fmt).timestamp()
+            except ValueError:
+                continue
+    return 0.0
+
+
+def _closed_after_app_start(value) -> bool:
+    return _timestamp_value(value) >= APP_STARTED_AT
+
+
 def _real_cleanup_bans(now_ts: float | None = None):
     now_ts = time.time() if now_ts is None else now_ts
     expired = [key for key, ban in _real_auto_bans.items() if ban.get("until", 0) <= now_ts]
@@ -1086,6 +1107,7 @@ def _real_recent_pair_trades(symbol: str, side: str) -> list[dict]:
     result = [
         t for t in trades
         if _canonical(t.get("symbol", "")).upper() == canonical and str(t.get("side", "")).upper() == pair
+        and _closed_after_app_start(t.get("closed_at"))
     ]
     return result[:PAPER2_OPTIMIZER["recent_trades"]]
 
@@ -1119,7 +1141,11 @@ def _real_refresh_auto_bans(now_ts: float | None = None):
     now_ts = time.time() if now_ts is None else now_ts
     _real_cleanup_bans(now_ts)
     trades = db.get_trade_history(limit=500)
-    pairs = {(t.get("symbol"), t.get("side")) for t in trades if t.get("symbol") and t.get("side")}
+    pairs = {
+        (t.get("symbol"), t.get("side"))
+        for t in trades
+        if t.get("symbol") and t.get("side") and _closed_after_app_start(t.get("closed_at"))
+    }
     min_trades = PAPER2_OPTIMIZER["min_trades_for_rating"]
     for symbol, side in pairs:
         stats = _real_pair_stats(symbol, side)
@@ -2278,6 +2304,7 @@ def _paper2_recent_pair_trades(account: PaperAccount, symbol: str, side: str) ->
     trades = [
         t for t in reversed(account.trade_history)
         if _canonical(t.symbol).upper() == canonical and t.side.upper() == pair
+        and _closed_after_app_start(t.close_time)
     ]
     return trades[:PAPER2_OPTIMIZER["recent_trades"]]
 
@@ -2310,7 +2337,7 @@ def _paper2_pair_stats(account: PaperAccount, symbol: str, side: str) -> dict:
 def _paper2_refresh_auto_bans(account: PaperAccount, now_ts: float | None = None):
     now_ts = time.time() if now_ts is None else now_ts
     _paper2_cleanup_bans(now_ts)
-    pairs = {(t.symbol, t.side) for t in account.trade_history}
+    pairs = {(t.symbol, t.side) for t in account.trade_history if _closed_after_app_start(t.close_time)}
     min_trades = PAPER2_OPTIMIZER["min_trades_for_rating"]
     for symbol, side in pairs:
         stats = _paper2_pair_stats(account, symbol, side)
