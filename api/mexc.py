@@ -545,16 +545,22 @@ def get_orderbook_summary(symbol: str) -> dict | None:
                 return float(level.get("vol") or level.get("quantity") or level.get("qty") or level.get("v") or level.get("1"))
             return float(level[1])
 
-        best_ask = _level_price(asks[0])
-        best_bid = _level_price(bids[0])
-        if best_bid <= 0:
+        clean_asks = [level for level in asks if _level_price(level) > 0 and _level_qty(level) > 0]
+        clean_bids = [level for level in bids if _level_price(level) > 0 and _level_qty(level) > 0]
+        if not clean_asks or not clean_bids:
+            return None
+        clean_asks.sort(key=_level_price)
+        clean_bids.sort(key=_level_price, reverse=True)
+        best_ask = _level_price(clean_asks[0])
+        best_bid = _level_price(clean_bids[0])
+        if best_bid <= 0 or best_ask <= best_bid:
             return None
         spread_amount = best_ask - best_bid
         spread_pct = round(spread_amount / best_bid * 100, 3)
-        ask_qty_2 = sum(_level_qty(a) for a in asks[:2])
-        bid_qty_2 = sum(_level_qty(b) for b in bids[:2])
-        ask_qty = sum(_level_qty(a) for a in asks[:5])
-        bid_qty = sum(_level_qty(b) for b in bids[:5])
+        ask_qty_2 = sum(_level_qty(a) for a in clean_asks[:2])
+        bid_qty_2 = sum(_level_qty(b) for b in clean_bids[:2])
+        ask_qty = sum(_level_qty(a) for a in clean_asks[:5])
+        bid_qty = sum(_level_qty(b) for b in clean_bids[:5])
         return {
             "bid": best_bid,
             "ask": best_ask,
@@ -588,16 +594,22 @@ async def get_orderbook_summary_async(symbol: str) -> dict | None:
                 return float(level.get("vol") or level.get("quantity") or level.get("qty") or level.get("v") or level.get("1"))
             return float(level[1])
 
-        best_ask = _level_price(asks[0])
-        best_bid = _level_price(bids[0])
-        if best_bid <= 0:
+        clean_asks = [level for level in asks if _level_price(level) > 0 and _level_qty(level) > 0]
+        clean_bids = [level for level in bids if _level_price(level) > 0 and _level_qty(level) > 0]
+        if not clean_asks or not clean_bids:
+            return None
+        clean_asks.sort(key=_level_price)
+        clean_bids.sort(key=_level_price, reverse=True)
+        best_ask = _level_price(clean_asks[0])
+        best_bid = _level_price(clean_bids[0])
+        if best_bid <= 0 or best_ask <= best_bid:
             return None
         spread_amount = best_ask - best_bid
         spread_pct = round(spread_amount / best_bid * 100, 3)
-        ask_qty_2 = sum(_level_qty(a) for a in asks[:2])
-        bid_qty_2 = sum(_level_qty(b) for b in bids[:2])
-        ask_qty = sum(_level_qty(a) for a in asks[:5])
-        bid_qty = sum(_level_qty(b) for b in bids[:5])
+        ask_qty_2 = sum(_level_qty(a) for a in clean_asks[:2])
+        bid_qty_2 = sum(_level_qty(b) for b in clean_bids[:2])
+        ask_qty = sum(_level_qty(a) for a in clean_asks[:5])
+        bid_qty = sum(_level_qty(b) for b in clean_bids[:5])
         return {
             "bid": best_bid,
             "ask": best_ask,

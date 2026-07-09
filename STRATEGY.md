@@ -279,3 +279,55 @@ Change:
 - MEXC WS now subscribes to both `sub.ticker` and `sub.depth` for active symbols.
 - Dashboard can still refresh/display REST fallback data, but that fallback is separated from live entry decisions.
 - `/api/debug/market` now exposes both Binance `GRAMUSDT` bookTicker and MEXC `GRAM_USDT` depth freshness.
+
+## 2026-07-09 14:25:00 +03:00
+
+MEXC WebSocket depth parsing corrected.
+
+Reason:
+
+- Live logs showed impossible MEXC spreads during normal-looking orderbooks, for example `GRAM: spread 40.703% > 0.09%`.
+- The screenshot showed GRAM near `1.6005 / 1.6006`, so the real visible spread was close to one tick, not tens of percent.
+- The bot was treating the first received WS depth row as the best ask/bid. WebSocket depth rows can arrive unsorted, so the first row is not guaranteed to be the top of book.
+
+Change:
+
+- MEXC WS asks are now sorted ascending before selecting best ask.
+- MEXC WS bids are now sorted descending before selecting best bid.
+- Invalid or zero price/quantity levels are ignored.
+- Crossed or malformed books are ignored instead of being used for live entry checks.
+
+## 2026-07-09 14:35:00 +03:00
+
+MEXC live top-of-book source corrected.
+
+Reason:
+
+- `push.depth` is an incremental depth channel, not a complete ready-to-use orderbook snapshot.
+- Using a single `push.depth` message as the whole orderbook can produce fake spreads or missing books.
+- MEXC `push.ticker` provides `bid1` and `ask1`, which are the live best bid/ask values needed for executable entry checks.
+
+Change:
+
+- Live MEXC best bid/ask/spread now comes from WebSocket `push.ticker` fields `bid1` and `ask1`.
+- `push.depth` no longer overwrites top-of-book bid/ask/spread.
+- `push.depth` is kept only as optional liquidity/quantity context when available.
+- MEXC WS top freshness uses a 2 second window to match the ticker update cadence.
+
+## 2026-07-09 15:00:00 +03:00
+
+MEXC WS availability and volume handling corrected.
+
+Reason:
+
+- Live logs still showed frequent `orderbook unavailable` skips.
+- MEXC `push.ticker` can be sparse for some symbols, so a 2 second top-of-book freshness window was too strict.
+- Live `push.depth` rows are incremental and should not reduce or block order size by themselves.
+- MEXC depth rows are `[price, volume, orders]`; volume is the second value.
+
+Change:
+
+- MEXC WS top-of-book freshness window increased to 6 seconds.
+- Live entries no longer resize or reject orders based only on partial `push.depth` quantity.
+- MEXC depth quantity parsing uses the second row value as volume.
+- The final pre-submit guard still blocks any order below the MEXC minimum notional.

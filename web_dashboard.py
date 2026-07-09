@@ -455,6 +455,8 @@ _market_ws_lock = threading.Lock()
 _market_ws_started = False
 _mexc_ws_prices: dict[str, float] = {}
 _mexc_ws_prices_ts: dict[str, float] = {}
+_mexc_ws_tops: dict[str, dict] = {}
+_mexc_ws_tops_ts: dict[str, float] = {}
 _binance_ws_prices: dict[str, float] = {}
 _binance_ws_prices_ts: dict[str, float] = {}
 _binance_books: dict[str, dict] = {}
@@ -897,6 +899,7 @@ async def fetch_mexc_prices_async(symbols: list[str]) -> dict:
 
 
 WS_PRICE_MAX_AGE = 5.0
+MEXC_WS_TOP_MAX_AGE = 6.0
 WS_DEPTH_MAX_AGE = 3.0
 
 
@@ -945,10 +948,15 @@ def _mexc_depth_debug(symbol: str = "GRAM") -> dict:
     now_ts = time.time()
     coin = symbol.replace("_USDT", "")
     ts = _mexc_ws_depth_ts.get(coin, 0.0)
+    top_ts = _mexc_ws_tops_ts.get(coin, 0.0)
     ob = _mexc_ws_depths.get(coin) or {}
     return {
         "symbol": f"{coin}_USDT",
         "depth_count": len(_mexc_ws_depths),
+        "top_count": len(_mexc_ws_tops),
+        "top_last_update_ts": top_ts,
+        "top_last_update_at": _format_ts(top_ts),
+        "top_age_seconds": round(now_ts - top_ts, 3) if top_ts else None,
         "last_update_ts": ts,
         "last_update_at": _format_ts(ts),
         "age_seconds": round(now_ts - ts, 3) if ts else None,
@@ -1026,14 +1034,28 @@ def _depth_summary_from_levels(symbol: str, asks: list, bids: list) -> dict | No
         return None
 
     def _price(level) -> float:
+        if isinstance(level, dict):
+            return float(level.get("price") or level.get("p") or level.get("0"))
         return float(level[0])
 
     def _qty(level) -> float:
-        return float(level[2] if len(level) > 2 else level[1])
+        if isinstance(level, dict):
+            return float(level.get("vol") or level.get("quantity") or level.get("qty") or level.get("v") or level.get("1"))
+        return float(level[1])
 
-    best_ask = _price(asks[0])
-    best_bid = _price(bids[0])
-    if best_bid <= 0:
+    try:
+        clean_asks = [level for level in asks if _price(level) > 0 and _qty(level) > 0]
+        clean_bids = [level for level in bids if _price(level) > 0 and _qty(level) > 0]
+    except (TypeError, ValueError):
+        return None
+    if not clean_asks or not clean_bids:
+        return None
+
+    clean_asks.sort(key=_price)
+    clean_bids.sort(key=_price, reverse=True)
+    best_ask = _price(clean_asks[0])
+    best_bid = _price(clean_bids[0])
+    if best_bid <= 0 or best_ask <= best_bid:
         return None
     spread_amount = best_ask - best_bid
     spread_pct = round(spread_amount / best_bid * 100, 3)
@@ -1042,11 +1064,33 @@ def _depth_summary_from_levels(symbol: str, asks: list, bids: list) -> dict | No
         "ask": best_ask,
         "spread_amount": round(spread_amount, 8),
         "spread_pct": spread_pct,
-        "bid_qty_2": round(sum(_qty(b) for b in bids[:2]), 4),
-        "ask_qty_2": round(sum(_qty(a) for a in asks[:2]), 4),
-        "bid_qty": round(sum(_qty(b) for b in bids[:5]), 4),
-        "ask_qty": round(sum(_qty(a) for a in asks[:5]), 4),
+        "bid_qty_2": round(sum(_qty(b) for b in clean_bids[:2]), 4),
+        "ask_qty_2": round(sum(_qty(a) for a in clean_asks[:2]), 4),
+        "bid_qty": round(sum(_qty(b) for b in clean_bids[:5]), 4),
+        "ask_qty": round(sum(_qty(a) for a in clean_asks[:5]), 4),
     }
+
+
+def _mexc_top_summary(symbol: str, bid: float, ask: float, previous: dict | None = None) -> dict | None:
+    if bid <= 0 or ask <= bid:
+        return None
+    spread_amount = ask - bid
+    ob = dict(previous or {})
+    ob.update({
+        "bid": bid,
+        "ask": ask,
+        "spread_amount": round(spread_amount, 8),
+        "spread_pct": round(spread_amount / bid * 100, 3),
+    })
+    return ob
+
+
+async def _mexc_ws_depth_is_sane(symbol: str, ob: dict) -> bool:
+    try:
+        allowed, _ = await _mexc_spread_allowed_async(symbol, ob)
+        return allowed
+    except Exception:
+        return False
 
 
 async def _mexc_market_ws_loop():
@@ -1082,6 +1126,21 @@ async def _mexc_market_ws_loop():
                         try:
                             _mexc_ws_prices[sym] = float(data.get("lastPrice"))
                             _mexc_ws_prices_ts[sym] = now_ts
+                            bid1 = float(data.get("bid1") or 0)
+                            ask1 = float(data.get("ask1") or 0)
+                            top = _mexc_top_summary(
+                                f"{sym}_USDT",
+                                bid1,
+                                ask1,
+                                _mexc_ws_depths.get(sym),
+                            )
+                            if top:
+                                _mexc_ws_tops[sym] = top
+                                _mexc_ws_tops_ts[sym] = now_ts
+                                _mexc_ws_depths[sym] = top
+                                _mexc_ws_depth_ts[sym] = now_ts
+                                _spreads[sym] = top
+                                _spread_updated_at[sym] = now_ts
                         except (TypeError, ValueError):
                             pass
                     elif channel == "push.depth":
@@ -1089,10 +1148,24 @@ async def _mexc_market_ws_loop():
                         sym = symbol.replace("_USDT", "")
                         ob = _depth_summary_from_levels(symbol, data.get("asks") or [], data.get("bids") or [])
                         if sym and ob:
-                            _mexc_ws_depths[sym] = ob
-                            _mexc_ws_depth_ts[sym] = now_ts
-                            _spreads[sym] = ob
-                            _spread_updated_at[sym] = now_ts
+                            existing = _mexc_ws_depths.get(sym, {})
+                            existing.update({
+                                "bid_qty_2": ob.get("bid_qty_2"),
+                                "ask_qty_2": ob.get("ask_qty_2"),
+                                "bid_qty": ob.get("bid_qty"),
+                                "ask_qty": ob.get("ask_qty"),
+                                "depth_version": data.get("version"),
+                            })
+                            if sym in _mexc_ws_tops:
+                                _mexc_ws_depths[sym] = existing
+                                _mexc_ws_depth_ts[sym] = _mexc_ws_tops_ts.get(sym, now_ts)
+                                _spreads[sym] = existing
+                                _spread_updated_at[sym] = _mexc_ws_depth_ts[sym]
+                            elif await _mexc_ws_depth_is_sane(symbol, ob):
+                                _mexc_ws_depths[sym] = ob
+                                _mexc_ws_depth_ts[sym] = now_ts
+                                _spreads[sym] = ob
+                                _spread_updated_at[sym] = now_ts
         except Exception as e:
             print(f"[WS] MEXC reconnect: {e}")
             await asyncio.sleep(2)
@@ -1316,7 +1389,7 @@ def _fresh_orderbook_summary(coin: str, max_age: float = ORDERBOOK_PREFLIGHT_MAX
     now_ts = time.time()
     if not allow_rest:
         ob = _mexc_ws_depths.get(coin)
-        if ob and now_ts - _mexc_ws_depth_ts.get(coin, 0) <= max_age:
+        if ob and now_ts - _mexc_ws_depth_ts.get(coin, 0) <= max(max_age, MEXC_WS_TOP_MAX_AGE):
             return ob
         return None
     ob = _spreads.get(coin)
@@ -1334,7 +1407,7 @@ async def _fresh_orderbook_summary_async(coin: str, max_age: float = ORDERBOOK_P
     now_ts = time.time()
     if not allow_rest:
         ob = _mexc_ws_depths.get(coin)
-        if ob and now_ts - _mexc_ws_depth_ts.get(coin, 0) <= max_age:
+        if ob and now_ts - _mexc_ws_depth_ts.get(coin, 0) <= max(max_age, MEXC_WS_TOP_MAX_AGE):
             return ob
         return None
     ob = _spreads.get(coin)
@@ -1507,6 +1580,9 @@ async def _orderbook_sized_entry_async(coin: str, side_label: str, requested_vol
     side_qty_key = "ask_qty_2" if side_label == "LONG" else "bid_qty_2"
     available = float(ob.get(side_qty_key) or 0)
     required = requested_vol * ORDERBOOK_MIN_FILL_RATIO
+    if not allow_rest:
+        return True, requested_vol, "", ob
+
     if available >= required:
         return True, requested_vol, "", ob
 
@@ -1979,6 +2055,11 @@ async def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[
             if sized_vol != vol:
                 print(f"[TRADE] SIZE {coin}: {book_reason}")
                 vol = sized_vol
+            contract = await get_contract_size_async(sym)
+            order_value = vol * float(contract.get("contractSize", 1)) * executable_entry
+            if order_value < 5.0:
+                print(f"[TRADE] SKIP {coin}: order value ${order_value:.2f} < MEXC minimum $5.00")
+                continue
             try:
                 entry_book = _mexc_book_snapshot(ob)
                 side = 1 if side_label == "LONG" else 3
