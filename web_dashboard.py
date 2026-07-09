@@ -460,6 +460,7 @@ _binance_ws_prices_ts: dict[str, float] = {}
 _binance_books: dict[str, dict] = {}
 _binance_books_ts: dict[str, float] = {}
 _mexc_ws_depth_ts: dict[str, float] = {}
+_mexc_ws_depths: dict[str, dict] = {}
 _binance_ws_diag = {
     "last_connected_at": 0.0,
     "last_reconnect_at": 0.0,
@@ -940,6 +941,26 @@ def _binance_book_debug(symbol: str = "GRAMUSDT") -> dict:
     }
 
 
+def _mexc_depth_debug(symbol: str = "GRAM") -> dict:
+    now_ts = time.time()
+    coin = symbol.replace("_USDT", "")
+    ts = _mexc_ws_depth_ts.get(coin, 0.0)
+    ob = _mexc_ws_depths.get(coin) or {}
+    return {
+        "symbol": f"{coin}_USDT",
+        "depth_count": len(_mexc_ws_depths),
+        "last_update_ts": ts,
+        "last_update_at": _format_ts(ts),
+        "age_seconds": round(now_ts - ts, 3) if ts else None,
+        "bid": ob.get("bid"),
+        "ask": ob.get("ask"),
+        "spread_amount": ob.get("spread_amount"),
+        "spread_pct": ob.get("spread_pct"),
+        "bid_qty_2": ob.get("bid_qty_2"),
+        "ask_qty_2": ob.get("ask_qty_2"),
+    }
+
+
 def _ws_symbols_snapshot() -> tuple[str, ...]:
     with _market_ws_lock:
         return tuple(sorted(_market_ws_symbols))
@@ -1008,7 +1029,7 @@ def _depth_summary_from_levels(symbol: str, asks: list, bids: list) -> dict | No
         return float(level[0])
 
     def _qty(level) -> float:
-        return float(level[1])
+        return float(level[2] if len(level) > 2 else level[1])
 
     best_ask = _price(asks[0])
     best_bid = _price(bids[0])
@@ -1039,6 +1060,7 @@ async def _mexc_market_ws_loop():
                 current_symbols = symbols
                 for sym in current_symbols:
                     await ws.send(json.dumps({"method": "sub.ticker", "param": {"symbol": f"{sym}_USDT"}, "gzip": False}))
+                    await ws.send(json.dumps({"method": "sub.depth", "param": {"symbol": f"{sym}_USDT"}, "gzip": False}))
                 last_ping = time.time()
                 print(f"[WS] MEXC market connected: {len(current_symbols)} symbols")
                 while True:
@@ -1062,6 +1084,15 @@ async def _mexc_market_ws_loop():
                             _mexc_ws_prices_ts[sym] = now_ts
                         except (TypeError, ValueError):
                             pass
+                    elif channel == "push.depth":
+                        symbol = msg.get("symbol") or data.get("symbol") or ""
+                        sym = symbol.replace("_USDT", "")
+                        ob = _depth_summary_from_levels(symbol, data.get("asks") or [], data.get("bids") or [])
+                        if sym and ob:
+                            _mexc_ws_depths[sym] = ob
+                            _mexc_ws_depth_ts[sym] = now_ts
+                            _spreads[sym] = ob
+                            _spread_updated_at[sym] = now_ts
         except Exception as e:
             print(f"[WS] MEXC reconnect: {e}")
             await asyncio.sleep(2)
@@ -1280,8 +1311,14 @@ def _real_strategy_sort_key(coin: str, mexc: dict, binance: dict) -> tuple[float
     return (-score, -abs(deviation) / threshold, coin)
 
 
-def _fresh_orderbook_summary(coin: str, max_age: float = ORDERBOOK_PREFLIGHT_MAX_AGE) -> dict | None:
+def _fresh_orderbook_summary(coin: str, max_age: float = ORDERBOOK_PREFLIGHT_MAX_AGE,
+                             allow_rest: bool = True) -> dict | None:
     now_ts = time.time()
+    if not allow_rest:
+        ob = _mexc_ws_depths.get(coin)
+        if ob and now_ts - _mexc_ws_depth_ts.get(coin, 0) <= max_age:
+            return ob
+        return None
     ob = _spreads.get(coin)
     if ob and now_ts - _spread_updated_at.get(coin, 0) <= max_age:
         return ob
@@ -1292,8 +1329,14 @@ def _fresh_orderbook_summary(coin: str, max_age: float = ORDERBOOK_PREFLIGHT_MAX
     return ob
 
 
-async def _fresh_orderbook_summary_async(coin: str, max_age: float = ORDERBOOK_PREFLIGHT_MAX_AGE) -> dict | None:
+async def _fresh_orderbook_summary_async(coin: str, max_age: float = ORDERBOOK_PREFLIGHT_MAX_AGE,
+                                         allow_rest: bool = True) -> dict | None:
     now_ts = time.time()
+    if not allow_rest:
+        ob = _mexc_ws_depths.get(coin)
+        if ob and now_ts - _mexc_ws_depth_ts.get(coin, 0) <= max_age:
+            return ob
+        return None
     ob = _spreads.get(coin)
     if ob and now_ts - _spread_updated_at.get(coin, 0) <= max_age:
         return ob
@@ -1305,8 +1348,9 @@ async def _fresh_orderbook_summary_async(coin: str, max_age: float = ORDERBOOK_P
 
 
 def _real_executable_change_pct(coin: str, entry_price: float, side: str,
-                                fallback_price: float | None = None) -> tuple[float, float]:
-    ob = _fresh_orderbook_summary(coin, max_age=0.5)
+                                fallback_price: float | None = None,
+                                allow_rest: bool = False) -> tuple[float, float]:
+    ob = _fresh_orderbook_summary(coin, max_age=0.5, allow_rest=allow_rest)
     executable_exit = fallback_price or 0.0
     if ob:
         executable_exit = ob.get("bid", executable_exit) if side == "LONG" else ob.get("ask", executable_exit)
@@ -1318,8 +1362,9 @@ def _real_executable_change_pct(coin: str, entry_price: float, side: str,
 
 
 async def _real_executable_change_pct_async(coin: str, entry_price: float, side: str,
-                                            fallback_price: float | None = None) -> tuple[float, float]:
-    ob = await _fresh_orderbook_summary_async(coin, max_age=0.5)
+                                            fallback_price: float | None = None,
+                                            allow_rest: bool = False) -> tuple[float, float]:
+    ob = await _fresh_orderbook_summary_async(coin, max_age=0.5, allow_rest=allow_rest)
     executable_exit = fallback_price or 0.0
     if ob:
         executable_exit = ob.get("bid", executable_exit) if side == "LONG" else ob.get("ask", executable_exit)
@@ -1333,7 +1378,7 @@ async def _real_executable_change_pct_async(coin: str, entry_price: float, side:
 async def _real_convergence_state_async(coin: str, side: str,
                                         fallback_mexc_price: float | None,
                                         fallback_binance_price: float | None) -> tuple[bool, float]:
-    ob = await _fresh_orderbook_summary_async(coin, max_age=0.5)
+    ob = await _fresh_orderbook_summary_async(coin, max_age=0.5, allow_rest=False)
     binance_bid, binance_ask = _binance_bid_ask(f"{_canonical(coin)}USDT")
     side = (side or "").upper()
 
@@ -1352,7 +1397,7 @@ async def _real_convergence_state_async(coin: str, side: str,
             return remaining_gap <= CLOSE_THRESHOLD, remaining_gap * 100
 
     deviation = _price_deviation(coin, fallback_mexc_price, fallback_binance_price)
-    return abs(deviation) < CLOSE_THRESHOLD, deviation * 100
+    return False, deviation * 100
 
 
 def _mexc_tick_size(symbol: str) -> float:
@@ -1453,8 +1498,9 @@ def _orderbook_allows_entry(coin: str, side_label: str, vol: float) -> tuple[boo
     return ok, reason, ob
 
 
-async def _orderbook_sized_entry_async(coin: str, side_label: str, requested_vol: float) -> tuple[bool, float, str, dict | None]:
-    ob = await _fresh_orderbook_summary_async(coin)
+async def _orderbook_sized_entry_async(coin: str, side_label: str, requested_vol: float,
+                                       allow_rest: bool = True) -> tuple[bool, float, str, dict | None]:
+    ob = await _fresh_orderbook_summary_async(coin, allow_rest=allow_rest)
     if not ob:
         return False, 0.0, "стакан недоступний", None
 
@@ -1804,7 +1850,7 @@ async def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[
             if _trading_coins and coin.upper() not in _trading_coins and _canonical(coin).upper() not in _trading_coins:
                 continue
             sym = f"{coin}_USDT"
-            ob = await _fresh_orderbook_summary_async(coin)
+            ob = await _fresh_orderbook_summary_async(coin, allow_rest=False)
             if not ob:
                 print(f"[TRADE] SKIP {coin}: стакан недоступний")
                 continue
@@ -1913,7 +1959,7 @@ async def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[
                 spread_pct,
             )
             margin = _real_adaptive_margin(base_margin, pair_stats, score, equity, s)
-            max_lev = await get_max_leverage_async(sym)
+            max_lev = await _max_leverage_cached_async(sym)
             if target_leverage and target_leverage > 0:
                 leverage = min(target_leverage, max_lev)
             else:
@@ -1926,7 +1972,7 @@ async def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[
             else:
                 position_value = margin * leverage
             vol = calc_volume(sym, position_value, executable_entry)
-            ok_book, sized_vol, book_reason, ob = await _orderbook_sized_entry_async(coin, side_label, vol)
+            ok_book, sized_vol, book_reason, ob = await _orderbook_sized_entry_async(coin, side_label, vol, allow_rest=False)
             if not ok_book:
                 print(f"[TRADE] SKIP {coin}: {book_reason}")
                 continue
@@ -2010,7 +2056,7 @@ def _do_close(coin: str, price: float, binance_price: float, reason: str):
                     pnl = 0.0
                     pnl_percent = 0.0
                 opened_ts = _position_open_time.get(coin, 0)
-                exit_ob = get_orderbook_summary(p["symbol"])
+                exit_ob = _fresh_orderbook_summary(coin, allow_rest=False)
                 exit_book = _mexc_book_snapshot(exit_ob)
                 exit_binance_bid, exit_binance_ask = _binance_bid_ask(f"{_canonical(coin)}USDT")
                 intended_exit_price = price
@@ -2115,7 +2161,7 @@ async def _do_close_async(coin: str, price: float, binance_price: float, reason:
                 pnl = 0.0
                 pnl_percent = 0.0
             opened_ts = _position_open_time.get(coin, 0)
-            exit_ob = await get_orderbook_summary_async(p["symbol"])
+            exit_ob = await _fresh_orderbook_summary_async(coin, allow_rest=False)
             exit_book = _mexc_book_snapshot(exit_ob)
             exit_binance_bid, exit_binance_ask = _binance_bid_ask(f"{_canonical(coin)}USDT")
             close_resp = await close_position_async(
@@ -3168,6 +3214,7 @@ async def update_cache_async():
                 "mexc_prices": mexc_prices,
                 "debug": {
                     "binance_book": _binance_book_debug("GRAMUSDT"),
+                    "mexc_depth": _mexc_depth_debug("GRAM"),
                     "active_coins_count": len(active_coins),
                     "trading_candidates_count": len(_trading_coins) if _trading_coins else len(active_coins),
                     "spread_cache_count": len(_spreads),
@@ -3375,7 +3422,9 @@ async def update_cache_async_v2():
                     _spread_updated_at[coin] = time.time()
 
             if _trading_enabled:
-                await run_trading(mexc_prices, binance_prices, active_coins, pos_set, account)
+                live_mexc_prices = _fresh_mexc_ws_prices(active_coins)
+                live_binance_prices = _fresh_binance_ws_prices(active_coins)
+                await run_trading(live_mexc_prices, live_binance_prices, active_coins, pos_set, account)
             if _paper_enabled:
                 await asyncio.to_thread(paper_run_trading, mexc_prices, binance_prices, active_coins)
             if _paper2_enabled:
@@ -3397,6 +3446,7 @@ async def update_cache_async_v2():
                 "mexc_prices": mexc_prices,
                 "debug": {
                     "binance_book": _binance_book_debug("GRAMUSDT"),
+                    "mexc_depth": _mexc_depth_debug("GRAM"),
                     "active_coins_count": len(active_coins),
                     "trading_candidates_count": len(_trading_coins) if _trading_coins else len(active_coins),
                     "spread_cache_count": len(_spreads),
@@ -3706,9 +3756,11 @@ async def api_clear_bans(req: Request):
 async def api_debug_market():
     return JSONResponse({
         "binance_book": _binance_book_debug("GRAMUSDT"),
+        "mexc_depth": _mexc_depth_debug("GRAM"),
         "binance_books_count": len(_binance_books),
         "binance_prices_count": len(_binance_ws_prices),
         "mexc_prices_count": len(_mexc_ws_prices),
+        "mexc_depths_count": len(_mexc_ws_depths),
         "spread_cache_count": len(_spreads),
         "max_leverage_cache_count": len(_max_leverage_cache),
         "mexc_tick_cache_count": len(_mexc_tick_cache),

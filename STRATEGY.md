@@ -260,3 +260,22 @@ Speed changes:
 - Live auto-ban recalculation is throttled to once every 10 seconds.
 - MEXC tick size and max leverage are cached to reduce repeated contract/leverage lookups.
 - Account data uses a short cache instead of being fetched on every cache loop.
+
+## 2026-07-09 01:30:45 +03:00
+
+Live market-data path switched to WebSocket-only.
+
+Reason:
+
+- Live entries should react to the freshest executable market data.
+- REST fallback is useful for dashboard display, but it is slower and can mix stale/approximate data into live signal decisions.
+- MEXC futures WebSocket supports `sub.depth` with `push.depth` updates, so MEXC bid/ask, spread, and depth quantity can be kept in a local WS cache.
+
+Change:
+
+- Live trading now passes WS-only MEXC/Binance price caches into the trading loop.
+- Live entry orderbook checks use only fresh MEXC WS depth; if WS depth is missing/stale, the signal is skipped.
+- Live convergence and executable PnL checks use only fresh MEXC WS depth plus Binance WS `bookTicker`.
+- MEXC WS now subscribes to both `sub.ticker` and `sub.depth` for active symbols.
+- Dashboard can still refresh/display REST fallback data, but that fallback is separated from live entry decisions.
+- `/api/debug/market` now exposes both Binance `GRAMUSDT` bookTicker and MEXC `GRAM_USDT` depth freshness.
