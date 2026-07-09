@@ -361,6 +361,33 @@ def get_trade_history(limit: int = 100) -> list[dict]:
         return []
 
 
+def repair_real_trade_execution_fields() -> int:
+    try:
+        conn = _get_conn()
+        cur = conn.cursor()
+        cur.execute("""
+            UPDATE closed_trades
+            SET exit_mexc_ask = exit_price
+            WHERE side = 'SHORT'
+              AND exit_price IS NOT NULL
+              AND (exit_mexc_ask IS NULL OR ABS(exit_mexc_ask - exit_price) > 0.000000001)
+        """)
+        short_count = cur.rowcount
+        cur.execute("""
+            UPDATE closed_trades
+            SET exit_mexc_bid = exit_price
+            WHERE side = 'LONG'
+              AND exit_price IS NOT NULL
+              AND (exit_mexc_bid IS NULL OR ABS(exit_mexc_bid - exit_price) > 0.000000001)
+        """)
+        long_count = cur.rowcount
+        cur.close()
+        return int(short_count or 0) + int(long_count or 0)
+    except Exception as e:
+        logger.exception("[DB] Trade execution field repair error: %s", e)
+        return 0
+
+
 def _save_paper_trade_to_table(table: str, symbol: str, side: str, entry_price: float, exit_price: float,
                                volume: float, margin: float, leverage: int,
                                pnl: float, pnl_percent: float, reason: str,

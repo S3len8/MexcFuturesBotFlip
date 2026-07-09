@@ -31,7 +31,7 @@ Current live/paper strategy summary:
   - The live bot also checks executable exit and avoids closing convergence exits that are below the configured minimum PnL threshold.
 - Position timeouts:
   - `TAO`: `35s`
-  - `GRAM`: `45s`
+  - `GRAM`: `15s`
   - `BCH`: `60s`
   - `ASTER`: `75s`
 - Risk/session controls:
@@ -331,3 +331,51 @@ Change:
 - Live entries no longer resize or reject orders based only on partial `push.depth` quantity.
 - MEXC depth quantity parsing uses the second row value as volume.
 - The final pre-submit guard still blocks any order below the MEXC minimum notional.
+
+## 2026-07-09 15:10:00 +03:00
+
+GRAM stale holding time reduced.
+
+Change:
+
+- `GRAM` live stale timeout changed from `45s` to `15s`.
+- Other symbols keep their existing stale timeout values.
+
+Idea under review, not implemented:
+
+- A break-even protection rule could close a position only after it first becomes profitable and then returns to the entry zone.
+- Mathematically this needs per-position state, for example `max_profit_seen_pct`.
+- Example rule: once profit reaches at least `+0.03%`, arm break-even protection; if profit later falls back to `0.00%` or slightly below after fees/slippage buffer, close.
+- A safer version would use a buffer: arm at `+0.04%`, close on rollback to `+0.005%` or `0%`, so tiny noise does not close immediately.
+- This was documented only and not added to code yet.
+
+## 2026-07-09 16:20:00 +03:00
+
+MEXC private WebSocket added for live account updates.
+
+Change:
+
+- The bot now logs in to MEXC private WebSocket with the existing WEB token.
+- Private WS subscribes to `order`, `order.deal`, `position`, and `asset` updates for active symbols.
+- Fresh private WS position cache is used before REST when the bot needs an open position for close/stop logic.
+- Dashboard debug now exposes private WS login state, last update timestamps, and cache sizes.
+
+Note:
+
+- Experimental WS order-submit method was tested only with invalid no-trade payloads; MEXC responded `Not support method`.
+- Therefore submit/close commands still use the existing web-private submit endpoint, while fills/positions/order updates are now tracked through private WebSocket.
+
+## 2026-07-09 16:40:00 +03:00
+
+Live close position lookup fixed.
+
+Reason:
+
+- Logs showed `convergence` and `stale` exits were detected for `GRAM`, but close was skipped with an empty `get_open_positions` response.
+- The close path was filtering MEXC open positions with `GRAM` instead of `GRAM_USDT` after the private WS speed-up.
+
+Change:
+
+- Close logic now checks the private WS position cache first.
+- If the WS cache is empty, it asks MEXC for `GRAM_USDT`.
+- If that filtered request is still empty, it falls back to the full open-position list and matches the symbol locally.

@@ -21,7 +21,7 @@ from api.mexc import (get_ticker, get_open_positions, get_account_asset,
                        close_position, submit_order, set_leverage,
                        calc_volume, get_max_leverage, get_order_info,
                        get_historical_positions, get_contract_size,
-                       is_auth_configured, MEXC_DEMO,
+                       is_auth_configured, MEXC_DEMO, WEB_TOKEN,
                        get_open_positions_async, get_account_asset_async,
                        get_zero_fee_symbols_async, get_orderbook_summary_async,
                        get_all_tickers_async, get_ticker_async,
@@ -453,6 +453,7 @@ _spread_cycle = 0
 _market_ws_symbols: set[str] = set()
 _market_ws_lock = threading.Lock()
 _market_ws_started = False
+_mexc_private_ws_started = False
 _mexc_ws_prices: dict[str, float] = {}
 _mexc_ws_prices_ts: dict[str, float] = {}
 _mexc_ws_tops: dict[str, dict] = {}
@@ -471,6 +472,23 @@ _binance_ws_diag = {
     "subscribed_symbols": [],
     "gram_in_stream_url": False,
 }
+_mexc_private_ws_diag = {
+    "last_connected_at": 0.0,
+    "last_login_at": 0.0,
+    "last_filter_at": 0.0,
+    "last_reconnect_at": 0.0,
+    "last_reconnect_reason": "",
+    "last_order_at": 0.0,
+    "last_deal_at": 0.0,
+    "last_position_at": 0.0,
+    "last_asset_at": 0.0,
+    "logged_in": False,
+    "subscribed_symbols": [],
+}
+_mexc_private_positions: dict[str, dict] = {}
+_mexc_private_positions_ts: dict[str, float] = {}
+_mexc_private_orders: dict[str, dict] = {}
+_mexc_private_deals: deque = deque(maxlen=200)
 _real_bans_refreshed_at = 0.0
 _max_leverage_cache: dict[str, tuple[float, int]] = {}
 _mexc_tick_cache: dict[str, tuple[float, float]] = {}
@@ -571,7 +589,7 @@ STRATEGY_COIN_PRIORITY = {
 
 COIN_STALE_TIMEOUTS = {
     "TAO": 35,
-    "GRAM": 45,
+    "GRAM": 15,
     "BCH": 60,
     "ASTER": 75,
 }
@@ -904,17 +922,22 @@ WS_DEPTH_MAX_AGE = 3.0
 
 
 def _market_ws_set_symbols(symbols: list[str]):
-    global _market_ws_started
-    wanted = {s.upper() for s in symbols}
+    global _market_ws_started, _mexc_private_ws_started
+    wanted = {_canonical(s).upper() for s in symbols if _canonical(s)}
     with _market_ws_lock:
         _market_ws_symbols.clear()
         _market_ws_symbols.update(wanted)
         should_start = not _market_ws_started
         if should_start:
             _market_ws_started = True
+        should_start_private = bool(WEB_TOKEN) and not _mexc_private_ws_started
+        if should_start_private:
+            _mexc_private_ws_started = True
     if should_start:
         threading.Thread(target=_run_mexc_market_ws, daemon=True, name="mexc-market-ws").start()
         threading.Thread(target=_run_binance_market_ws, daemon=True, name="binance-market-ws").start()
+    if should_start_private:
+        threading.Thread(target=_run_mexc_private_ws, daemon=True, name="mexc-private-ws").start()
 
 
 def _format_ts(ts: float | int | None) -> str:
@@ -1225,6 +1248,175 @@ def _run_mexc_market_ws():
 
 def _run_binance_market_ws():
     asyncio.run(_binance_market_ws_loop())
+
+
+def _payload_items(data) -> list[dict]:
+    if isinstance(data, list):
+        return [item for item in data if isinstance(item, dict)]
+    if isinstance(data, dict):
+        return [data]
+    return []
+
+
+def _private_position_symbol(position: dict) -> str:
+    return _canonical(str(position.get("symbol") or "").replace("_USDT", "")).upper()
+
+
+def _private_positions_response(symbol: str | None = None, max_age: float = 5.0) -> dict | None:
+    now_ts = time.time()
+    wanted = _canonical(symbol).upper() if symbol else None
+    positions = []
+    for sym, pos in list(_mexc_private_positions.items()):
+        if wanted and sym != wanted:
+            continue
+        if now_ts - _mexc_private_positions_ts.get(sym, 0.0) > max_age:
+            continue
+        try:
+            if float(pos.get("holdVol", 0) or 0) <= 0:
+                continue
+        except (TypeError, ValueError):
+            continue
+        positions.append(dict(pos))
+    if not positions:
+        return None
+    return {"success": True, "data": positions}
+
+
+def _position_matches_coin(position: dict, coin: str) -> bool:
+    return _canonical(str(position.get("symbol") or "").replace("_USDT", "")).upper() == _canonical(coin).upper()
+
+
+def _open_positions_for_close(coin: str) -> dict:
+    symbol = f"{_canonical(coin).upper()}_USDT"
+    raw = _private_positions_response(coin)
+    if raw and raw.get("data"):
+        return raw
+    try:
+        raw = get_open_positions(symbol)
+        if raw.get("success") and any(_position_matches_coin(p, coin) for p in raw.get("data", [])):
+            return raw
+    except Exception:
+        pass
+    return get_open_positions()
+
+
+async def _open_positions_for_close_async(coin: str) -> dict:
+    symbol = f"{_canonical(coin).upper()}_USDT"
+    raw = _private_positions_response(coin)
+    if raw and raw.get("data"):
+        return raw
+    try:
+        raw = await get_open_positions_async(symbol)
+        if raw.get("success") and any(_position_matches_coin(p, coin) for p in raw.get("data", [])):
+            return raw
+    except Exception:
+        pass
+    return await get_open_positions_async()
+
+
+def _apply_private_position_update(position: dict, now_ts: float):
+    sym = _private_position_symbol(position)
+    if not sym:
+        return
+    try:
+        hold_vol = float(position.get("holdVol", 0) or 0)
+    except (TypeError, ValueError):
+        hold_vol = 0.0
+    if hold_vol <= 0:
+        _mexc_private_positions.pop(sym, None)
+        _mexc_private_positions_ts.pop(sym, None)
+        return
+    _mexc_private_positions[sym] = position
+    _mexc_private_positions_ts[sym] = now_ts
+
+
+async def _mexc_private_ws_apply_filter(ws, symbols: tuple[str, ...]):
+    rules = [f"{sym}_USDT" for sym in symbols]
+    filters = [
+        {"filter": "order", "rules": rules},
+        {"filter": "order.deal", "rules": rules},
+        {"filter": "position", "rules": rules},
+        {"filter": "asset"},
+    ]
+    await ws.send(json.dumps({"method": "personal.filter", "param": {"filters": filters}}))
+    _mexc_private_ws_diag["last_filter_at"] = time.time()
+    _mexc_private_ws_diag["subscribed_symbols"] = list(rules)
+
+
+async def _mexc_private_ws_loop():
+    if not WEB_TOKEN:
+        return
+    while True:
+        try:
+            async with websockets.connect("wss://contract.mexc.com/edge", ping_interval=None, max_queue=512) as ws:
+                _mexc_private_ws_diag.update({
+                    "last_connected_at": time.time(),
+                    "logged_in": False,
+                    "last_reconnect_reason": "",
+                })
+                await ws.send(json.dumps({
+                    "subscribe": False,
+                    "method": "login",
+                    "param": {"token": WEB_TOKEN},
+                }))
+                current_symbols = tuple()
+                last_ping = time.time()
+                print("[WS] MEXC private connected")
+                while True:
+                    symbols = _ws_symbols_snapshot()
+                    if _mexc_private_ws_diag.get("logged_in") and symbols != current_symbols:
+                        await _mexc_private_ws_apply_filter(ws, symbols)
+                        current_symbols = symbols
+                    if time.time() - last_ping >= 15:
+                        await ws.send(json.dumps({"method": "ping"}))
+                        last_ping = time.time()
+                    try:
+                        raw = await asyncio.wait_for(ws.recv(), timeout=2)
+                    except asyncio.TimeoutError:
+                        continue
+                    msg = json.loads(raw)
+                    channel = msg.get("channel")
+                    data = msg.get("data")
+                    now_ts = time.time()
+                    if channel == "rs.login":
+                        if data == "success" or (isinstance(data, dict) and data.get("code") == 0):
+                            _mexc_private_ws_diag["logged_in"] = True
+                            _mexc_private_ws_diag["last_login_at"] = now_ts
+                            await _mexc_private_ws_apply_filter(ws, symbols)
+                            current_symbols = symbols
+                            print("[WS] MEXC private login ok")
+                        else:
+                            raise RuntimeError(f"private ws login failed: {data}")
+                    elif channel == "push.personal.position":
+                        for item in _payload_items(data):
+                            _apply_private_position_update(item, now_ts)
+                        _mexc_private_ws_diag["last_position_at"] = now_ts
+                    elif channel == "push.personal.order":
+                        for item in _payload_items(data):
+                            order_id = item.get("orderId") or item.get("id") or item.get("externalOid")
+                            if order_id:
+                                _mexc_private_orders[str(order_id)] = item
+                        _mexc_private_ws_diag["last_order_at"] = now_ts
+                    elif channel == "push.personal.order.deal":
+                        for item in _payload_items(data):
+                            _mexc_private_deals.append({"ts": now_ts, **item})
+                        _mexc_private_ws_diag["last_deal_at"] = now_ts
+                    elif channel == "push.personal.asset":
+                        _mexc_private_ws_diag["last_asset_at"] = now_ts
+                    elif channel == "rs.error":
+                        print(f"[WS] MEXC private error: {data}")
+        except Exception as e:
+            _mexc_private_ws_diag.update({
+                "last_reconnect_at": time.time(),
+                "last_reconnect_reason": str(e),
+                "logged_in": False,
+            })
+            print(f"[WS] MEXC private reconnect: {e}")
+            await asyncio.sleep(2)
+
+
+def _run_mexc_private_ws():
+    asyncio.run(_mexc_private_ws_loop())
 
 
 def _real_pair_key(symbol: str, side: str) -> str:
@@ -1688,6 +1880,7 @@ def _float_value(payload: dict, *keys: str, default: float = 0.0) -> float:
 def _save_real_close(record: dict, exchange_pos: dict | None = None):
     global _trade_stats
     exchange_pos = exchange_pos or {}
+    has_exchange_fill = bool(exchange_pos)
     entry_price = _float_value(exchange_pos, "openAvgPrice", "holdAvgPrice", default=record["entry_price"])
     exit_price = _float_value(exchange_pos, "closeAvgPrice", "newCloseAvgPrice", default=record["exit_price"])
     volume = _float_value(exchange_pos, "closeVol", default=record["volume"])
@@ -1715,6 +1908,14 @@ def _save_real_close(record: dict, exchange_pos: dict | None = None):
           f"{source} PnL={pnl:+.4f}$ | MEXC: {entry_price:.4f} -> {exit_price:.4f} | "
           f"BINANCE: {e_binance:.4f} -> {exit_binance_text} | held={record['time_held']:.0f}s vol={volume}")
 
+    exit_mexc_bid = record.get("exit_mexc_bid")
+    exit_mexc_ask = record.get("exit_mexc_ask")
+    if has_exchange_fill and exit_price:
+        if str(record.get("side", "")).upper() == "SHORT":
+            exit_mexc_ask = exit_price
+        elif str(record.get("side", "")).upper() == "LONG":
+            exit_mexc_bid = exit_price
+
     db.save_trade(
         symbol=record["coin"],
         side=record["side"],
@@ -1735,8 +1936,8 @@ def _save_real_close(record: dict, exchange_pos: dict | None = None):
         entry_mexc_ask=record.get("entry_mexc_ask"),
         entry_mexc_bid_qty=record.get("entry_mexc_bid_qty"),
         entry_mexc_ask_qty=record.get("entry_mexc_ask_qty"),
-        exit_mexc_bid=record.get("exit_mexc_bid"),
-        exit_mexc_ask=record.get("exit_mexc_ask"),
+        exit_mexc_bid=exit_mexc_bid,
+        exit_mexc_ask=exit_mexc_ask,
         exit_mexc_bid_qty=record.get("exit_mexc_bid_qty"),
         exit_mexc_ask_qty=record.get("exit_mexc_ask_qty"),
         exit_binance_bid=record.get("exit_binance_bid"),
@@ -2113,13 +2314,13 @@ def _do_close(coin: str, price: float, binance_price: float, reason: str):
         return
     _fast_guard_closing.add(coin)
     try:
-        raw = get_open_positions()
+        raw = _open_positions_for_close(coin)
         if not (raw.get("success") and raw.get("data")):
             print(f"[TRADE] CLOSE SKIP {coin} — {reason}: порожня відповідь get_open_positions")
             return
         found = False
         for p in raw["data"]:
-            if p["symbol"].replace("_USDT", "") == coin and float(p.get("holdVol", 0)) > 0:
+            if _position_matches_coin(p, coin) and float(p.get("holdVol", 0)) > 0:
                 found = True
                 close_side = 4 if p.get("positionType") == 1 else 2
                 side_str = "LONG" if p.get("positionType") == 1 else "SHORT"
@@ -2221,13 +2422,13 @@ async def _do_close_async(coin: str, price: float, binance_price: float, reason:
         return
     _fast_guard_closing.add(coin)
     try:
-        raw = await get_open_positions_async()
+        raw = await _open_positions_for_close_async(coin)
         if not (raw.get("success") and raw.get("data")):
             print(f"[TRADE] CLOSE SKIP {coin} — {reason}: порожня відповідь get_open_positions")
             return
         found = False
         for p in raw["data"]:
-            if p["symbol"].replace("_USDT", "") != coin or float(p.get("holdVol", 0)) <= 0:
+            if not _position_matches_coin(p, coin) or float(p.get("holdVol", 0)) <= 0:
                 continue
             found = True
             close_side = 4 if p.get("positionType") == 1 else 2
@@ -2309,7 +2510,7 @@ async def _do_close_async(coin: str, price: float, binance_price: float, reason:
 
 def _close_all_real_positions():
     try:
-        raw = get_open_positions()
+        raw = _private_positions_response() or get_open_positions()
         if not (raw.get("success") and raw.get("data")):
             return
         closed = 0
@@ -2342,7 +2543,7 @@ def _close_all_real_positions():
 
 async def _close_all_real_positions_async():
     try:
-        raw = await get_open_positions_async()
+        raw = _private_positions_response() or await get_open_positions_async()
         if not (raw.get("success") and raw.get("data")):
             return
         closed = 0
@@ -3104,12 +3305,16 @@ async def update_cache_async():
             with ThreadPoolExecutor(max_workers=8) as pool:
                 active_coins = _filtered_market_coins(coins)
                 _market_ws_set_symbols(active_coins)
+                private_positions = _private_positions_response(max_age=5.0)
                 tasks = {
                     pool.submit(fetch_mexc_prices, active_coins): "mexc",
                     pool.submit(fetch_binance_prices, active_coins): "binance",
                     pool.submit(get_account_asset): "account",
-                    pool.submit(get_open_positions): "positions",
                 }
+                if private_positions is None:
+                    tasks[pool.submit(get_open_positions)] = "positions"
+                else:
+                    raw_positions = private_positions
                 for f in as_completed(tasks):
                     tag = tasks[f]
                     try:
@@ -3364,8 +3569,9 @@ async def update_cache_async_v2():
                 fetch_mexc_prices_async(active_coins),
                 fetch_binance_prices_dashboard_async(active_coins),
             ]
+            private_positions = _private_positions_response(max_age=5.0)
             fetch_account = t0 - account_cache_ts >= SLOW_ACCOUNT_REFRESH_INTERVAL
-            fetch_positions = t0 - positions_cache_ts >= SLOW_POSITIONS_REFRESH_INTERVAL
+            fetch_positions = private_positions is None and t0 - positions_cache_ts >= SLOW_POSITIONS_REFRESH_INTERVAL
             if fetch_account:
                 tasks.append(get_account_asset_async())
             if fetch_positions:
@@ -3377,10 +3583,13 @@ async def update_cache_async_v2():
             if fetch_account:
                 account_raw = results[idx]
                 idx += 1
-            raw_positions = positions_cache
+            raw_positions = private_positions or positions_cache
             if fetch_positions:
                 raw_positions = results[idx]
                 positions_cache = raw_positions
+                positions_cache_ts = t0
+            elif private_positions is not None:
+                positions_cache = private_positions
                 positions_cache_ts = t0
 
             if account_raw and account_raw.get("success"):
@@ -3845,6 +4054,22 @@ async def api_debug_market():
         "spread_cache_count": len(_spreads),
         "max_leverage_cache_count": len(_max_leverage_cache),
         "mexc_tick_cache_count": len(_mexc_tick_cache),
+        "mexc_private_ws": {
+            "logged_in": _mexc_private_ws_diag.get("logged_in"),
+            "last_connected_at": _format_ts(_mexc_private_ws_diag.get("last_connected_at", 0.0)),
+            "last_login_at": _format_ts(_mexc_private_ws_diag.get("last_login_at", 0.0)),
+            "last_filter_at": _format_ts(_mexc_private_ws_diag.get("last_filter_at", 0.0)),
+            "last_reconnect_at": _format_ts(_mexc_private_ws_diag.get("last_reconnect_at", 0.0)),
+            "last_reconnect_reason": _mexc_private_ws_diag.get("last_reconnect_reason", ""),
+            "last_order_at": _format_ts(_mexc_private_ws_diag.get("last_order_at", 0.0)),
+            "last_deal_at": _format_ts(_mexc_private_ws_diag.get("last_deal_at", 0.0)),
+            "last_position_at": _format_ts(_mexc_private_ws_diag.get("last_position_at", 0.0)),
+            "last_asset_at": _format_ts(_mexc_private_ws_diag.get("last_asset_at", 0.0)),
+            "subscribed_symbols": _mexc_private_ws_diag.get("subscribed_symbols", []),
+            "positions_count": len(_mexc_private_positions),
+            "orders_count": len(_mexc_private_orders),
+            "deals_count": len(_mexc_private_deals),
+        },
         "ws_symbols": list(_ws_symbols_snapshot()),
     })
 
