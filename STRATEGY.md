@@ -379,3 +379,122 @@ Change:
 - Close logic now checks the private WS position cache first.
 - If the WS cache is empty, it asks MEXC for `GRAM_USDT`.
 - If that filtered request is still empty, it falls back to the full open-position list and matches the symbol locally.
+
+## 2026-07-10 12:20:00 +03:00
+
+Live HFT arbitrage logic rebuilt around raw executable spreads and native exchange tick sizes.
+
+Supersedes:
+
+- The old shared-tick comparison for `GRAM`.
+- The old normalized convergence logic.
+- The old percent-threshold live entry logic for executable spread decisions.
+- The old per-symbol stale timeout exit logic in live trading.
+
+Hard rule:
+
+- Prices from Binance and MEXC must not be rounded, normalized, or converted to a shared comparison tick for live entry/exit decisions.
+- Each exchange keeps its own native tick size.
+- For `GRAM`, Binance tick size is `0.001` and MEXC tick size is `0.0001`.
+- Live spread calculations use raw floating-point bid/ask values from the WebSocket/orderbook caches.
+- `_comparison_price` is now a raw float passthrough, not a shared-tick normalizer.
+
+Initialization:
+
+- Binance tick size is loaded from Binance futures market parameters via `exchangeInfo`.
+- Minimum absolute entry spread is dynamic:
+
+```text
+Min_Spread_Entry = 2 * Binance_Tick_Size
+```
+
+- For `GRAM`, this means:
+
+```text
+Min_Spread_Entry = 2 * 0.001 = 0.0020
+```
+
+- Exit decay factor:
+
+```text
+Exit_Decay_Factor = 0.20
+```
+
+Entry rules:
+
+- Live entry uses only executable cross-side bid/ask spreads.
+- `LONG` signal:
+
+```text
+raw_long_delta = Binance_Bid - MEXC_Ask
+enter LONG on MEXC when raw_long_delta >= Min_Spread_Entry
+```
+
+- `SHORT` signal:
+
+```text
+raw_short_delta = MEXC_Bid - Binance_Ask
+enter SHORT on MEXC when raw_short_delta >= Min_Spread_Entry
+```
+
+- Entry order is sent as a MEXC market order.
+- On successful submit, the bot stores the exact raw entry spread:
+
+```text
+initial_spread = raw_delta
+target_exit_spread = initial_spread * Exit_Decay_Factor
+```
+
+Exit rules:
+
+- Each position uses its own stored `initial_spread`.
+- Target residual spread:
+
+```text
+Target_Exit_Spread = initial_spread * 0.20
+```
+
+- `LONG` exit monitor:
+
+```text
+current_spread = Binance_Bid - MEXC_Bid
+exit LONG when current_spread <= Target_Exit_Spread
+```
+
+- `SHORT` exit monitor:
+
+```text
+current_spread = MEXC_Ask - Binance_Ask
+exit SHORT when current_spread <= Target_Exit_Spread
+```
+
+- Convergence close reason saved to the database is short (`convergence`); detailed raw spread and target values remain in logs.
+
+Emergency protection:
+
+- Maximum live holding time is now `7` seconds.
+- If a position is active for `>= 7` seconds, the bot ignores convergence state and forces a market exit.
+- This emergency timeout is also enforced by the fast guard.
+
+Post-close scan pause:
+
+- After every successful full position close, the bot pauses market scanning for a randomized human-like timeout:
+
+```python
+await asyncio.sleep(random.randint(15, 20))
+```
+
+- During this pause, new entry scanning is blocked.
+
+Operational protection:
+
+- If MEXC rejects an entry with code `10014` (`position-opening frequency temporarily limited`), live entry scanning pauses for `60` seconds.
+- `closed_trades.reason` is expanded to `VARCHAR(160)`, and `save_trade` truncates reason strings defensively before inserting, so long diagnostic close reasons cannot break trade persistence.
+
+Verification:
+
+- Syntax check passed:
+
+```text
+python -m py_compile web_dashboard.py db.py exchange\binance.py
+```

@@ -10,6 +10,7 @@ from utils.logging_config import get_logger
 
 load_dotenv(Path(__file__).parent / ".env")
 logger = get_logger(__name__)
+MAX_REASON_LEN = 160
 
 DB_CONFIG = {
     "host": os.getenv("DB_HOST", "localhost"),
@@ -114,6 +115,10 @@ def init_db():
             cur.execute(f"ALTER TABLE closed_trades ADD COLUMN IF NOT EXISTS {col} {ddl}")
         except Exception:
             pass
+    try:
+        cur.execute("ALTER TABLE closed_trades ALTER COLUMN reason TYPE VARCHAR(160)")
+    except Exception:
+        pass
     cur.execute("""
         CREATE TABLE IF NOT EXISTS paper_trades (
             id SERIAL PRIMARY KEY,
@@ -273,8 +278,13 @@ def save_trade(symbol: str, side: str, entry_price: float, exit_price: float,
                intended_exit_ask: float = None):
     try:
         total_fee = (entry_fee or 0.0) + (exit_fee or 0.0)
+        reason = str(reason or "")[:MAX_REASON_LEN]
         conn = _get_conn()
         cur = conn.cursor()
+        try:
+            cur.execute("ALTER TABLE closed_trades ALTER COLUMN reason TYPE VARCHAR(160)")
+        except Exception:
+            pass
         cur.execute("""
             INSERT INTO closed_trades
                 (symbol, side, entry_price, exit_price, volume, pnl, pnl_percent, reason, opened_at,

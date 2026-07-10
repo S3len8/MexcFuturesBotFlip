@@ -2087,7 +2087,7 @@ async def _sync_pending_real_closes_async(force: bool = False):
 
 
 async def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[str], account: dict):
-    global _trade_stats, _position_open_time, _spreads, _daily_trades, _daily_trades_date, _real_bans_refreshed_at
+    global _trade_stats, _position_open_time, _spreads, _daily_trades, _daily_trades_date, _real_bans_refreshed_at, _market_scan_resume_at
     if _fee_kill_triggered:
         await _sync_pending_real_closes_async()
         return
@@ -2170,8 +2170,11 @@ async def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[
 
             current_spread = _raw_exit_spread(side, mexc_bid, mexc_ask, binance_bid, binance_ask)
             if current_spread <= float(target_exit_spread):
-                reason = f"convergence raw_spread={current_spread:.8f} target={float(target_exit_spread):.8f}"
-                print(f"[EXIT] {coin}: {reason} age={age:.2f}s")
+                reason = "convergence"
+                print(
+                    f"[EXIT] {coin}: {reason} raw_spread={current_spread:.8f} "
+                    f"target={float(target_exit_spread):.8f} age={age:.2f}s"
+                )
                 await _do_close_async(coin, executable_exit, exit_binance_ref, reason)
                 continue
 
@@ -2315,6 +2318,10 @@ async def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[
                           f"| margin=${margin:.2f} cross={leverage}x vol={vol}")
                 else:
                     msg = resp.get('msg', resp.get('message', 'невідома помилка'))
+                    if str(resp.get("code", "")) == "10014":
+                        pause = 60
+                        _market_scan_resume_at = max(_market_scan_resume_at, time.time() + pause)
+                        print(f"[TRADE] MEXC frequency limit; market scan paused {pause}s")
                     print(f"[TRADE] FAIL {label} {coin} | {msg} | код={resp.get('code', '?')} | vol={vol} price={m_price}")
             except Exception as e:
                 print(f"[TRADE] ERROR {coin} | exception: {e}")
