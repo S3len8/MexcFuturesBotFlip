@@ -488,7 +488,7 @@ await asyncio.sleep(random.randint(15, 20))
 
 Operational protection:
 
-- If MEXC rejects an entry with code `10014` (`position-opening frequency temporarily limited`), live entry scanning pauses for `60` seconds.
+- If MEXC rejects an entry with code `10014` (`position-opening frequency temporarily limited`), live trading is paused until a manual Start command.
 - `closed_trades.reason` is expanded to `VARCHAR(160)`, and `save_trade` truncates reason strings defensively before inserting, so long diagnostic close reasons cannot break trade persistence.
 
 Verification:
@@ -537,7 +537,7 @@ Half-open and frozen-cache protection:
 - If a selected symbol has no fresh local top-of-book update for more than:
 
 ```text
-WS_STALE_SYMBOL_TIMEOUT = 2s
+WS_STALE_SYMBOL_TIMEOUT = 5s
 ```
 
 then the bot:
@@ -548,14 +548,85 @@ then the bot:
 
 Market-data stream load reduction:
 
-- Binance live market data remains `bookTicker`.
-- MEXC live market data now uses the light `sub.ticker` top-of-book stream for bid/ask.
+- Binance live market data remains individual futures `{symbol}@bookTicker`.
+- MEXC live market data now uses individual per-contract `sub.ticker` subscriptions for every selected working symbol.
+- `WS_STALE_SYMBOL_TIMEOUT` is currently `5s`; this avoids reconnect storms when an exchange stream is alive but individual symbols are quiet.
 - MEXC `sub.depth` is no longer subscribed for live entry data, reducing queue pressure and avoiding old incremental depth messages affecting execution decisions.
+- MEXC heartbeat uses application-level JSON ping:
+
+```json
+{"method": "ping"}
+```
+
+- The bot expects `channel: "pong"` and reconnects if it is not observed within the pong timeout.
 
 Process separation note:
 
 - The immediate hardening removes blocking disk/DB work from the live async path and protects stale WS caches.
 - A separate process entrypoint now exists: `live_trading_core.py`.
 - `live_trading_core.py` starts the live updater, market WebSockets, fast guard, and trading loop without starting Uvicorn or serving the dashboard.
-- The dashboard process can be started with `DASHBOARD_ONLY=true` to avoid starting the live trading core inside the web process.
-- Full dashboard/core state and command sharing should be implemented as a follow-up with an explicit IPC/Redis protocol, so the dashboard can control the core without shared in-memory globals.
+- The dashboard process is dashboard-only by default and does not start the live trading core unless `DASHBOARD_START_CORE=true` is explicitly set.
+- Normal separated startup:
+
+```text
+python live_trading_core.py
+python web_dashboard.py
+```
+
+- The live core publishes ready-to-display dashboard state into Redis under `cryptobot:live_state`.
+- The dashboard `/api/live` endpoint reads that Redis state instead of reading live in-memory trading globals.
+- Dashboard start/stop buttons manage `live_trading_core.py` as an external subprocess:
+  - start: `python live_trading_core.py`
+  - stop: terminate the process from the stored `live_trading_core.pid`
+- The dashboard no longer calls live trading functions directly in normal separated mode.
+- Redis is configured through `REDIS_URL`; this project uses `redis://localhost:6381/0` to avoid the standard port used by other projects.
+
+## 2026-07-10 13:20:00 +03:00
+
+Dashboard/core responsibility split completed.
+
+`live_trading_core.py`:
+
+- Owns all live trading responsibilities.
+- Holds Binance and MEXC WebSocket clients.
+- Maintains market caches and position state.
+- Calculates executable spreads and entry/exit signals.
+- Sends and closes MEXC orders.
+- Publishes ready dashboard state into Redis.
+
+`web_dashboard.py`:
+
+- Is now a lightweight FastAPI UI process.
+- Does not import Binance/MEXC clients.
+- Does not open exchange WebSockets.
+- Does not calculate trading signals.
+- Does not submit or close exchange orders.
+- Reads live status from Redis key `cryptobot:live_state`.
+- Starts `live_trading_core.py` only as an external subprocess.
+- Stops the core by terminating the PID stored in `live_trading_core.pid`.
+- Keeps only read-only display endpoints, configuration file endpoints, and disabled placeholders for controls that belong to the core.
+
+## 2026-07-10 13:35:00 +03:00
+
+Redis publish crash and autonomous-core behavior fixed.
+
+Fixes:
+
+- Redis state publishing no longer crashes when top-of-book data has no `bid_qty` / `ask_qty`.
+- Dashboard coin rows now use safe quantity fallback:
+  - `bid_qty`,
+  - then `bid_qty_2`,
+  - otherwise `null`.
+- Same fallback is used for `ask_qty`.
+- This prevents `KeyError: 'bid_qty'` from stopping the async market/cache loop before prices reach Redis.
+
+Core lifecycle:
+
+- `live_trading_core.py` no longer autostarts trading by default.
+- Dashboard start button starts the core subprocess with `LIVE_CORE_AUTOSTART=true`.
+- Dashboard pause button sends a Redis command `pause`; the core keeps running but stops opening/closing strategy-driven trades.
+- Dashboard resume/start button sends `resume` if the core process already exists, or starts `live_trading_core.py` if it is not running.
+- Dashboard hard stop / emergency stop terminates the process by `live_trading_core.pid`.
+- The core is not tied to the dashboard event loop or dashboard process lifetime.
+- If the dashboard process itself shuts down normally, it performs cleanup and terminates the core process by `live_trading_core.pid`.
+- Pause/Resume are trading-state commands; dashboard process shutdown is a hard cleanup for all child processes.

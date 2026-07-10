@@ -9,6 +9,7 @@ import aiohttp
 import httpx
 from dotenv import load_dotenv
 
+from bot_session import BOT_SESSION
 from utils import json_compat as json
 from utils.cache import cache
 from utils.logging_config import get_logger
@@ -31,7 +32,9 @@ MEXC_DEMO = os.getenv("MEXC_DEMO", "false").lower() == "true"
 _PUBLIC_HOST = "contract.mexc.com"
 _PRIVATE_HOST = "contract.mexc.com"
 _contract_sizes: dict[str, dict] = {}
-_async_session: aiohttp.ClientSession | None = None
+_last_private_nonce = 0
+_last_private_header_debug: dict = {}
+_REQUEST_JOURNAL_ENABLED = os.getenv("MEXC_REQUEST_JOURNAL", "true").lower() in {"1", "true", "yes", "on"}
 
 
 def _make_sync_client() -> httpx.Client:
@@ -45,9 +48,24 @@ _client = _make_sync_client()
 
 _BASE_HEADERS = {
     "accept": "*/*",
+    "accept-language": "uk-UA,uk;q=0.9,en-US;q=0.8,en;q=0.7",
+    "cache-control": "no-cache",
     "content-type": "application/json",
     "origin": "https://www.mexc.com",
-    "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+    "pragma": "no-cache",
+    "priority": "u=1, i",
+    "referer": "https://www.mexc.com/",
+    "sec-ch-ua": '"Not)A;Brand";v="8", "Chromium";v="138", "Google Chrome";v="138"',
+    "sec-ch-ua-mobile": "?0",
+    "sec-ch-ua-platform": '"Windows"',
+    "sec-fetch-dest": "empty",
+    "sec-fetch-mode": "cors",
+    "sec-fetch-site": "same-site",
+    "user-agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/138.0.0.0 Safari/537.36"
+    ),
 }
 
 
@@ -56,19 +74,65 @@ class MexcAuthError(RuntimeError):
 
 
 async def _get_session() -> aiohttp.ClientSession:
-    global _async_session
-    if _async_session is None or _async_session.closed:
-        timeout = aiohttp.ClientTimeout(total=10)
-        connector = aiohttp.TCPConnector(ttl_dns_cache=300, limit=200, enable_cleanup_closed=True)
-        _async_session = aiohttp.ClientSession(timeout=timeout, connector=connector)
-    return _async_session
+    return await BOT_SESSION.http_session()
 
 
 async def close_async_client() -> None:
-    global _async_session
-    if _async_session is not None and not _async_session.closed:
-        await _async_session.close()
-    _async_session = None
+    await BOT_SESSION.close()
+
+
+async def get_async_session_debug() -> dict:
+    session = await _get_session()
+    return {
+        "session_id": id(session),
+        "closed": session.closed,
+        "cookie_count": len(session.cookie_jar),
+    }
+
+
+def get_private_header_debug() -> dict:
+    return dict(_last_private_header_debug)
+
+
+def _safe_journal_body(data):
+    if isinstance(data, dict):
+        return {
+            key: ("<present>" if key in {"k0", "p0", "mtoken", "chash"} else value)
+            for key, value in data.items()
+        }
+    return data
+
+
+def _log_private_request_journal(method: str, url: str, path: str, data, headers: dict,
+                                 started_ns: int, status: int, raw: str) -> None:
+    if not _REQUEST_JOURNAL_ENABLED:
+        return
+    is_private = "/private/" in path or "/private/" in url or "Authorization" in headers
+    if not is_private:
+        return
+    latency_ms = round((time.perf_counter_ns() - started_ns) / 1_000_000, 3)
+    response = None
+    if raw:
+        try:
+            response = json.loads(raw)
+        except Exception:
+            response = raw[:300]
+    entry = {
+        "method": method,
+        "url": url,
+        "path": path,
+        "latency_ms": latency_ms,
+        "status": status,
+        "request": {
+            "body": _safe_journal_body(data),
+            "header_names": sorted(headers.keys()),
+            "nonce": headers.get("x-mxc-nonce"),
+            "has_auth": bool(headers.get("Authorization")),
+            "has_sign": bool(headers.get("x-mxc-sign")),
+        },
+        "response": response,
+    }
+    logger.info("[MEXC_REQ] %s", json.dumps(entry, ensure_ascii=False, separators=(",", ":")))
 
 
 def _json_response(resp, raw: str):
@@ -90,9 +154,12 @@ def _request(host: str, method: str, path: str, params: dict | None = None,
         req_headers.update(headers)
     if body is not None:
         req_headers["content-length"] = str(len(body.encode()))
+    _last_private_header_debug["request_header_names"] = sorted(req_headers.keys())
 
     url = f"https://{host}/api/v1{path}{qs}"
+    started_ns = time.perf_counter_ns()
     resp = _client.request(method, url, content=body, headers=req_headers, timeout=timeout)
+    _log_private_request_journal(method, url, path, data, req_headers, started_ns, resp.status_code, resp.text)
     return _json_response(resp, resp.text)
 
 
@@ -106,11 +173,14 @@ async def _request_async(host: str, method: str, path: str, params: dict | None 
         req_headers.update(headers)
     if body is not None:
         req_headers["content-length"] = str(len(body.encode()))
+    _last_private_header_debug["request_header_names"] = sorted(req_headers.keys())
 
     session = await _get_session()
     url = f"https://{host}/api/v1{path}{qs}"
+    started_ns = time.perf_counter_ns()
     async with session.request(method, url, data=body, headers=req_headers, timeout=timeout) as resp:
         raw = await resp.text()
+        _log_private_request_journal(method, url, path, data, req_headers, started_ns, resp.status, raw)
         return _json_response(resp, raw)
 
 
@@ -128,13 +198,66 @@ def _private_headers() -> dict:
     return {"Authorization": WEB_TOKEN}
 
 
+async def _request_url_async(url: str, data: dict | list | None = None,
+                             headers: dict | None = None, timeout: int = 10):
+    global _last_private_header_debug
+    body = None if data is None else json.dumps(data, separators=(",", ":"))
+    req_headers = dict(_BASE_HEADERS)
+    if headers:
+        req_headers.update(headers)
+    if body is not None:
+        req_headers["content-length"] = str(len(body.encode()))
+    safe_data = None
+    if isinstance(data, dict):
+        safe_data = {
+            key: ("<present>" if key in {"k0", "p0", "mtoken", "chash"} else value)
+            for key, value in data.items()
+        }
+    _last_private_header_debug = {
+        "browser_endpoint": True,
+        "body": json.dumps(safe_data, separators=(",", ":")) if safe_data is not None else None,
+        "body_md5": hashlib.md5(body.encode()).hexdigest() if body is not None else None,
+        "body_length": len(body.encode()) if body is not None else 0,
+        "request_header_names": sorted(req_headers.keys()),
+    }
+
+    session = await _get_session()
+    started_ns = time.perf_counter_ns()
+    async with session.post(url, data=body, headers=req_headers, timeout=timeout) as resp:
+        raw = await resp.text()
+        _log_private_request_journal("POST", url, url, data, req_headers, started_ns, resp.status, raw)
+        return _json_response(resp, raw)
+
+
+async def browser_create_order_async(payload: dict, mhash: str):
+    url = f"https://www.mexc.com/api/platform/futures/api/v1/private/order/create?mhash={mhash}"
+    return await _request_url_async(url, payload, headers=_private_headers())
+
+
+def _next_private_nonce() -> str:
+    global _last_private_nonce
+    now = int(time.time() * 1000)
+    if now <= _last_private_nonce:
+        now = _last_private_nonce + 1
+    _last_private_nonce = now
+    return str(now)
+
+
 def _private_post_headers(data: dict | list) -> dict:
+    global _last_private_header_debug
     headers = _private_headers()
-    nonce = str(int(time.time() * 1000))
+    nonce = _next_private_nonce()
     body = json.dumps(data, separators=(",", ":"))
     key = hashlib.md5(f"{WEB_TOKEN}{nonce}".encode()).hexdigest()[7:]
     headers["x-mxc-nonce"] = nonce
     headers["x-mxc-sign"] = hashlib.md5(f"{nonce}{body}{key}".encode()).hexdigest()
+    _last_private_header_debug = {
+        "nonce": nonce,
+        "body": body,
+        "body_md5": hashlib.md5(body.encode()).hexdigest(),
+        "body_length": len(body.encode()),
+        "header_names": sorted(headers.keys()),
+    }
     return headers
 
 

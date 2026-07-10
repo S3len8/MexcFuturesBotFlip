@@ -4,13 +4,13 @@ import os
 import aiohttp
 import httpx
 
+from bot_session import BOT_SESSION
 from utils import json_compat as json
 from utils.cache import cache
 from utils.logging_config import get_logger
 
 BINANCE_API = "https://fapi.binance.com"
 logger = get_logger(__name__)
-_session: aiohttp.ClientSession | None = None
 
 
 def _make_sync_client() -> httpx.Client:
@@ -24,19 +24,11 @@ _sync_client = _make_sync_client()
 
 
 async def _get_session() -> aiohttp.ClientSession:
-    global _session
-    if _session is None or _session.closed:
-        timeout = aiohttp.ClientTimeout(total=10)
-        connector = aiohttp.TCPConnector(ttl_dns_cache=300, limit=200, enable_cleanup_closed=True)
-        _session = aiohttp.ClientSession(timeout=timeout, connector=connector)
-    return _session
+    return await BOT_SESSION.http_session()
 
 
 async def close_async_client() -> None:
-    global _session
-    if _session is not None and not _session.closed:
-        await _session.close()
-    _session = None
+    await BOT_SESSION.close()
 
 
 async def fetch_prices_async(symbols: list[str]) -> dict:
