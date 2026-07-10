@@ -68,6 +68,44 @@ async def fetch_prices_async(symbols: list[str]) -> dict:
         return {}
 
 
+async def fetch_exchange_info_async(symbols: list[str] | None = None) -> dict:
+    params = {}
+    if symbols:
+        normalized = sorted({s.upper().replace("USDT", "") for s in symbols})
+        params["symbols"] = json.dumps([f"{s}USDT" for s in normalized])
+
+    session = await _get_session()
+    async with session.get(f"{BINANCE_API}/fapi/v1/exchangeInfo", params=params) as resp:
+        raw = await resp.text()
+        resp.raise_for_status()
+        return json.loads(raw)
+
+
+def _tick_size_from_symbol_info(item: dict) -> float:
+    for rule in item.get("filters", []):
+        if rule.get("filterType") == "PRICE_FILTER":
+            try:
+                return float(rule.get("tickSize") or 0.0)
+            except (TypeError, ValueError):
+                return 0.0
+    return 0.0
+
+
+async def fetch_tick_sizes_async(symbols: list[str]) -> dict[str, float]:
+    if not symbols:
+        return {}
+    try:
+        info = await fetch_exchange_info_async(symbols)
+        return {
+            item["symbol"]: _tick_size_from_symbol_info(item)
+            for item in info.get("symbols", [])
+            if item.get("symbol")
+        }
+    except Exception as exc:
+        logger.warning("Binance tick size fetch failed: %s", exc)
+        return {}
+
+
 def fetch_prices(symbols: list[str]) -> dict:
     try:
         asyncio.get_running_loop()

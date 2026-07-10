@@ -3,6 +3,7 @@ import asyncio
 import threading
 import functools
 import math
+import random
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import asynccontextmanager
@@ -29,7 +30,10 @@ from api.mexc import (get_ticker, get_open_positions, get_account_asset,
                        submit_order_async, set_leverage_async,
                        get_max_leverage_async, get_order_info_async,
                        get_historical_positions_async, get_contract_size_async)
-from exchange.binance import fetch_prices_async as fetch_binance_prices_async
+from exchange.binance import (
+    fetch_prices_async as fetch_binance_prices_async,
+    fetch_tick_sizes_async as fetch_binance_tick_sizes_async,
+)
 import db
 from bot.paper_trading import PaperAccount, MARGIN_PER_TRADE, LEVERAGE, INITIAL_BALANCE
 
@@ -48,13 +52,16 @@ ENTRY_THRESHOLDS = {
 DEFAULT_ENTRY_THRESHOLD = 0.001  # 0.1% для остальных монет
 CLOSE_THRESHOLD = 0.0002
 STALE_TIMEOUT = 60
+EXIT_DECAY_FACTOR = 0.20
+MAX_ACTIVE_TRADE_SECONDS = 7.0
+POST_CLOSE_SCAN_PAUSE_MIN = 15
+POST_CLOSE_SCAN_PAUSE_MAX = 20
 MAX_MEXC_TICK_SPREAD_PCT = 0.09
 MAX_SPREAD_PCT = MAX_MEXC_TICK_SPREAD_PCT
 ENTRY_COMPARE_DECIMALS = 5
 PRICE_TICKS = {
     "GRAM": {"mexc": 0.0001, "binance": 0.001},
 }
-GRAM_MIN_EXECUTABLE_EDGE = 0.002
 SPREAD_REFRESH_INTERVAL = 10
 ORDERBOOK_MIN_FILL_RATIO = 1.05
 ORDERBOOK_PREFLIGHT_MAX_AGE = 0.5
@@ -287,10 +294,7 @@ def _round_to_tick(price: float | int | None, tick: float) -> float:
 
 
 def _comparison_price(coin: str, price: float | int | None, exchange: str) -> float:
-    tick = _common_compare_tick(coin)
-    if tick <= 0:
-        return float(price or 0.0)
-    return _round_to_tick(price, tick)
+    return float(price or 0.0)
 
 
 def _price_deviation(coin: str, mexc_price: float | int | None,
@@ -492,8 +496,11 @@ _mexc_private_deals: deque = deque(maxlen=200)
 _real_bans_refreshed_at = 0.0
 _max_leverage_cache: dict[str, tuple[float, int]] = {}
 _mexc_tick_cache: dict[str, tuple[float, float]] = {}
+_binance_tick_cache: dict[str, tuple[float, float]] = {}
+_market_scan_resume_at = 0.0
 MAX_LEVERAGE_CACHE_TTL = 600
 MEXC_TICK_CACHE_TTL = 3600
+BINANCE_TICK_CACHE_TTL = 3600
 REAL_BAN_REFRESH_INTERVAL = 10
 SLOW_ACCOUNT_REFRESH_INTERVAL = 2.0
 SLOW_POSITIONS_REFRESH_INTERVAL = 1.0
@@ -1687,6 +1694,55 @@ async def _mexc_tick_size_async(symbol: str) -> float:
     return tick
 
 
+async def _binance_tick_size_async(symbol: str) -> float:
+    normalized = symbol.upper()
+    if not normalized.endswith("USDT"):
+        normalized = f"{normalized}USDT"
+    now_ts = time.time()
+    cached = _binance_tick_cache.get(normalized)
+    if cached and now_ts - cached[0] <= BINANCE_TICK_CACHE_TTL:
+        return cached[1]
+    ticks = await fetch_binance_tick_sizes_async([normalized])
+    tick = float(ticks.get(normalized) or 0.0)
+    if tick <= 0:
+        tick = _exchange_tick(normalized.replace("USDT", ""), "binance")
+    if tick <= 0:
+        tick = 0.001
+    _binance_tick_cache[normalized] = (now_ts, tick)
+    return tick
+
+
+async def _min_spread_entry_async(coin: str) -> float:
+    binance_tick = await _binance_tick_size_async(f"{_canonical(coin)}USDT")
+    return 2 * binance_tick
+
+
+def _raw_entry_delta(side_label: str, mexc_bid: float, mexc_ask: float,
+                     binance_bid: float, binance_ask: float) -> float:
+    if side_label == "LONG":
+        return float(binance_bid) - float(mexc_ask)
+    if side_label == "SHORT":
+        return float(mexc_bid) - float(binance_ask)
+    return 0.0
+
+
+def _raw_exit_spread(side_label: str, mexc_bid: float, mexc_ask: float,
+                     binance_bid: float, binance_ask: float) -> float:
+    if side_label == "LONG":
+        return float(binance_bid) - float(mexc_bid)
+    if side_label == "SHORT":
+        return float(mexc_ask) - float(binance_ask)
+    return 0.0
+
+
+def _set_post_close_scan_pause(reason: str, pause: int | None = None):
+    global _market_scan_resume_at
+    pause = random.randint(POST_CLOSE_SCAN_PAUSE_MIN, POST_CLOSE_SCAN_PAUSE_MAX) if pause is None else pause
+    _market_scan_resume_at = time.time() + pause
+    print(f"[COOLDOWN] market scan paused {pause}s after {reason}")
+    return pause
+
+
 async def _max_leverage_cached_async(symbol: str) -> int:
     now_ts = time.time()
     cached = _max_leverage_cache.get(symbol)
@@ -1839,6 +1895,8 @@ def _sync_pending_real_opens(raw_positions: dict | None, pos_set: set[str]):
                 "opened_at": pending["opened_at"],
                 "side": pending["side"],
                 "entry_fee": 0.0,
+                "initial_spread": pending.get("initial_spread"),
+                "target_exit_spread": pending.get("target_exit_spread"),
                 "entry_mexc_bid": pending.get("entry_mexc_bid"),
                 "entry_mexc_ask": pending.get("entry_mexc_ask"),
                 "entry_mexc_bid_qty": pending.get("entry_mexc_bid_qty"),
@@ -2084,44 +2142,43 @@ async def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[
         if in_pos:
             ot = _position_open_time.get(coin, 0)
             age = now_ts - ot if ot else 0
-            stale_timeout = _coin_stale_timeout(coin, s)
-            stale_ready = ot and age >= stale_timeout
-
-            # TP/SL check
             entry_info = _position_entry.get(coin, {})
-            entry_price = entry_info.get("entry_price")
             side = entry_info.get("side")
-            tp_sl_reason = None
-            change_pct = 0.0
-            if entry_price and entry_price > 0 and side:
-                change_pct, executable_exit = await _real_executable_change_pct_async(coin, entry_price, side, m_price)
-                if change_pct <= -abs(REAL_STRATEGY["stop_against_pct"]):
-                    tp_sl_reason = f"stop-against -{abs(REAL_STRATEGY['stop_against_pct']):.4f}% observed {change_pct:.4f}%"
-                elif change_pct <= -abs(REAL_SOFT_STOP_PCT):
-                    tp_sl_reason = f"soft-stop -{REAL_SOFT_STOP_PCT:.4f}% observed {change_pct:.4f}%"
-                elif _canonical(coin).upper() == "GRAM" and change_pct <= -abs(REAL_GRAM_STALE_SOFT_STOP_PCT):
-                    tp_sl_reason = f"gram-soft -{REAL_GRAM_STALE_SOFT_STOP_PCT:.4f}% observed {change_pct:.4f}%"
-                elif change_pct <= -5.0:
-                    tp_sl_reason = f"stop-loss {change_pct:.1f}%"
-                elif change_pct >= 5.0:
-                    tp_sl_reason = f"take-profit {change_pct:.1f}%"
-            convergence_price_ready, convergence_gap_pct = await _real_convergence_state_async(coin, side, m_price, b_price)
-            conv_ready = (
-                bool(b_price)
-                and convergence_price_ready
-                and change_pct >= REAL_MIN_CONVERGENCE_PNL_PCT
-            )
+            side = (side or "").upper()
+            exit_ob = await _fresh_orderbook_summary_async(coin, allow_rest=False)
+            binance_bid, binance_ask = _binance_bid_ask(f"{_canonical(coin)}USDT")
+            if not exit_ob or not binance_bid or not binance_ask or side not in ("LONG", "SHORT"):
+                continue
 
-            if tp_sl_reason:
-                print(f"[EXIT] {coin}: {tp_sl_reason} | MEXC={m_price} BINANCE={b_price}")
-                await _do_close_async(coin, m_price, b_price, tp_sl_reason)
-            elif conv_ready or stale_ready:
-                reason = "convergence" if conv_ready else f"stale {age:.0f}s"
-                print(f"[EXIT] {coin}: gap={convergence_gap_pct:+.4f}% dev={dev_pct:+.4f}% age={age:.0f}s MEXC={m_price} BINANCE={b_price} -> {reason}")
-                await _do_close_async(coin, m_price, b_price, reason)
+            mexc_bid = float(exit_ob["bid"])
+            mexc_ask = float(exit_ob["ask"])
+            executable_exit = mexc_bid if side == "LONG" else mexc_ask
+            exit_binance_ref = binance_bid if side == "LONG" else binance_ask
+
+            if ot and age >= MAX_ACTIVE_TRADE_SECONDS:
+                reason = f"emergency-timeout {age:.2f}s"
+                print(f"[EXIT] {coin}: {reason} -> forced market exit")
+                await _do_close_async(coin, executable_exit, exit_binance_ref, reason)
+                continue
+
+            target_exit_spread = entry_info.get("target_exit_spread")
+            if target_exit_spread is None:
+                initial_spread = entry_info.get("initial_spread")
+                target_exit_spread = float(initial_spread) * EXIT_DECAY_FACTOR if initial_spread is not None else None
+            if target_exit_spread is None:
+                continue
+
+            current_spread = _raw_exit_spread(side, mexc_bid, mexc_ask, binance_bid, binance_ask)
+            if current_spread <= float(target_exit_spread):
+                reason = f"convergence raw_spread={current_spread:.8f} target={float(target_exit_spread):.8f}"
+                print(f"[EXIT] {coin}: {reason} age={age:.2f}s")
+                await _do_close_async(coin, executable_exit, exit_binance_ref, reason)
+                continue
 
         threshold = ENTRY_THRESHOLDS.get(_canonical(coin).upper(), DEFAULT_ENTRY_THRESHOLD)
         if b_price and not in_pos:
+            if now_ts < _market_scan_resume_at:
+                continue
             if len(pos_set) >= MAX_OPEN_POSITIONS:
                 continue
             if _trading_coins and coin.upper() not in _trading_coins and _canonical(coin).upper() not in _trading_coins:
@@ -2143,51 +2200,24 @@ async def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[
 
             mexc_ask = float(ob["ask"])
             mexc_bid = float(ob["bid"])
-            mexc_ask_cmp = _comparison_price(coin, mexc_ask, "mexc")
-            mexc_bid_cmp = _comparison_price(coin, mexc_bid, "mexc")
-            binance_bid_cmp = _comparison_price(coin, binance_bid, "binance")
-            binance_ask_cmp = _comparison_price(coin, binance_ask, "binance")
-            mexc_internal_ratio = mexc_ask_cmp / mexc_bid_cmp if mexc_bid_cmp else 0
-            long_ratio = binance_bid_cmp / mexc_ask_cmp if mexc_ask_cmp else 0
-            short_ratio = mexc_bid_cmp / binance_ask_cmp if binance_ask_cmp else 0
-            long_edge_pct = (long_ratio - 1) * 100
-            short_edge_pct = (short_ratio - 1) * 100
-            mexc_internal_ratio_cmp = _ceil_for_entry_compare(mexc_internal_ratio)
-            long_ratio_cmp = _ceil_for_entry_compare(long_ratio)
-            short_ratio_cmp = _ceil_for_entry_compare(short_ratio)
-            threshold_pct_cmp = _ceil_for_entry_compare(threshold * 100)
-            long_edge_pct_cmp = _ceil_for_entry_compare(long_edge_pct)
-            short_edge_pct_cmp = _ceil_for_entry_compare(short_edge_pct)
-            if long_ratio_cmp >= mexc_internal_ratio_cmp and long_edge_pct_cmp >= threshold_pct_cmp:
+            min_spread_entry = await _min_spread_entry_async(coin)
+            raw_long_delta = _raw_entry_delta("LONG", mexc_bid, mexc_ask, binance_bid, binance_ask)
+            raw_short_delta = _raw_entry_delta("SHORT", mexc_bid, mexc_ask, binance_bid, binance_ask)
+            if raw_long_delta >= min_spread_entry:
                 side_label = "LONG"
-                effective_deviation = long_ratio - 1
                 executable_entry = mexc_ask
                 binance_entry_ref = binance_bid
-                effective_edge_pct = long_edge_pct_cmp
-            elif short_ratio_cmp >= mexc_internal_ratio_cmp and short_edge_pct_cmp >= threshold_pct_cmp:
+                initial_spread = raw_long_delta
+            elif raw_short_delta >= min_spread_entry:
                 side_label = "SHORT"
-                effective_deviation = -(short_ratio - 1)
                 executable_entry = mexc_bid
                 binance_entry_ref = binance_ask
-                effective_edge_pct = short_edge_pct_cmp
+                initial_spread = raw_short_delta
             else:
                 continue
-
-            if _canonical(coin).upper() == "GRAM":
-                executable_edge = _gram_executable_edge(
-                    side_label,
-                    mexc_bid,
-                    mexc_ask,
-                    binance_bid,
-                    binance_ask,
-                )
-                if executable_edge is None or executable_edge < GRAM_MIN_EXECUTABLE_EDGE - 1e-12:
-                    observed = "n/a" if executable_edge is None else f"{executable_edge:.4f}"
-                    print(
-                        f"[TRADE] SKIP {coin}: executable {side_label} edge "
-                        f"{observed} < {GRAM_MIN_EXECUTABLE_EDGE:.4f}"
-                    )
-                    continue
+            target_exit_spread = initial_spread * EXIT_DECAY_FACTOR
+            effective_deviation = initial_spread / executable_entry if executable_entry else 0.0
+            effective_edge_pct = effective_deviation * 100
 
             ban = _real_auto_bans.get(_real_pair_key(coin, side_label))
             if ban and ban.get("until", 0) > now_ts:
@@ -2197,16 +2227,6 @@ async def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[
             if now_ts - last_sig < SIGNAL_COOLDOWN:
                 continue
             spread_pct = ob.get("spread_pct", 999)
-            entry_buffer = REAL_ENTRY_EDGE_BUFFER_PCT
-            if _canonical(coin).upper() == "GRAM" and side_label == "SHORT":
-                entry_buffer = REAL_GRAM_SHORT_EDGE_BUFFER_PCT
-            required_edge_pct = _ceil_for_entry_compare((spread_pct or 0) + entry_buffer)
-            if spread_pct is not None and effective_edge_pct <= required_edge_pct:
-                print(
-                    f"[TRADE] SKIP {coin}: edge {effective_edge_pct:.4f}% <= "
-                    f"spread {spread_pct:.4f}% + buffer {entry_buffer:.4f}%"
-                )
-                continue
 
             sym = f"{coin}_USDT"
             equity = account.get("equity", 0)
@@ -2286,10 +2306,12 @@ async def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[
                         "entry_mexc_ask": entry_book["ask"],
                         "entry_mexc_bid_qty": entry_book["bid_qty"],
                         "entry_mexc_ask_qty": entry_book["ask_qty"],
+                        "initial_spread": initial_spread,
+                        "target_exit_spread": target_exit_spread,
                     })
                     _daily_trades += 1
                     pending_open_coins.add(coin)
-                    print(f"[ENTER] SENT {label} {coin} | edge={effective_edge_pct:.4f}% raw_dev={dev_pct:+.4f}% | score={score:.2f} | MEXC={m_price:.4f} BINANCE={b_price:.4f} "
+                    print(f"[ENTER] SENT {label} {coin} | raw_spread={initial_spread:.8f} min={min_spread_entry:.8f} target_exit={target_exit_spread:.8f} | edge={effective_edge_pct:.4f}% | score={score:.2f} | MEXC bid/ask={mexc_bid}/{mexc_ask} BINANCE bid/ask={binance_bid}/{binance_ask} "
                           f"| margin=${margin:.2f} cross={leverage}x vol={vol}")
                 else:
                     msg = resp.get('msg', resp.get('message', 'невідома помилка'))
@@ -2404,6 +2426,7 @@ def _do_close(coin: str, price: float, binance_price: float, reason: str):
                         "queued_at": time.time(),
                         "attempts": 0,
                     })
+                    _set_post_close_scan_pause(reason)
                 else:
                     msg = close_resp.get('msg', close_resp.get('message', 'невідома помилка'))
                     print(f"[TRADE] CLOSE FAIL {coin} — {reason} | {msg} | код={close_resp.get('code', '?')}")
@@ -2495,7 +2518,10 @@ async def _do_close_async(coin: str, price: float, binance_price: float, reason:
                     "queued_at": time.time(),
                     "attempts": 0,
                 })
+                pause = random.randint(POST_CLOSE_SCAN_PAUSE_MIN, POST_CLOSE_SCAN_PAUSE_MAX)
+                _set_post_close_scan_pause(reason, pause)
                 print(f"[EXIT] CLOSE {side_str} {coin} | {reason} | PnL={pnl:+.2f}$ held={time_held:.0f}s vol={volume}")
+                await asyncio.sleep(pause)
             else:
                 msg = close_resp.get("msg", close_resp.get("message", "невідома помилка"))
                 print(f"[TRADE] CLOSE FAIL {coin} — {reason} | {msg} | код={close_resp.get('code', '?')}")
@@ -2584,26 +2610,23 @@ def _fast_position_guard():
             for coin, entry_info in items:
                 if coin in _fast_guard_closing:
                     continue
-                entry_price = float(entry_info.get("entry_price") or 0)
                 side = entry_info.get("side")
-                if not entry_price or side not in ("LONG", "SHORT"):
+                side = (side or "").upper()
+                opened_at = float(entry_info.get("opened_at") or _position_open_time.get(coin, 0) or 0)
+                if not opened_at or side not in ("LONG", "SHORT"):
                     continue
-
-                change_pct, executable_exit = _real_executable_change_pct(coin, entry_price, side)
-                canonical = _canonical(coin).upper()
-                fast_stop = REAL_GRAM_FAST_STOP_PCT if canonical == "GRAM" else REAL_FAST_STOP_PCT
-                reason = None
-                if change_pct <= -abs(fast_stop):
-                    reason = f"fast-stop -{fast_stop:.4f}% observed {change_pct:.4f}%"
-                elif change_pct <= -abs(REAL_SOFT_STOP_PCT):
-                    reason = f"soft-stop -{REAL_SOFT_STOP_PCT:.4f}% observed {change_pct:.4f}%"
-                elif canonical == "GRAM" and change_pct <= -abs(REAL_GRAM_STALE_SOFT_STOP_PCT):
-                    reason = f"gram-soft -{REAL_GRAM_STALE_SOFT_STOP_PCT:.4f}% observed {change_pct:.4f}%"
-
-                if reason:
-                    print(f"[FAST] CLOSE {coin}: {reason} executable={executable_exit}")
-                    b_price = _binance_ws_prices.get(f"{_canonical(coin)}USDT") or 0
-                    _do_close(coin, executable_exit, b_price, reason)
+                age = time.time() - opened_at
+                if age < MAX_ACTIVE_TRADE_SECONDS:
+                    continue
+                ob = _fresh_orderbook_summary(coin, allow_rest=False)
+                binance_bid, binance_ask = _binance_bid_ask(f"{_canonical(coin)}USDT")
+                if not ob or not binance_bid or not binance_ask:
+                    continue
+                executable_exit = float(ob["bid"]) if side == "LONG" else float(ob["ask"])
+                b_price = binance_bid if side == "LONG" else binance_ask
+                reason = f"emergency-timeout {age:.2f}s"
+                print(f"[FAST] CLOSE {coin}: {reason} executable={executable_exit}")
+                _do_close(coin, executable_exit, b_price, reason)
             time.sleep(FAST_GUARD_INTERVAL)
         except Exception as e:
             print(f"[FAST] guard error: {e}")
@@ -2621,26 +2644,23 @@ async def _fast_position_guard_async():
             for coin, entry_info in items:
                 if coin in _fast_guard_closing:
                     continue
-                entry_price = float(entry_info.get("entry_price") or 0)
                 side = entry_info.get("side")
-                if not entry_price or side not in ("LONG", "SHORT"):
+                side = (side or "").upper()
+                opened_at = float(entry_info.get("opened_at") or _position_open_time.get(coin, 0) or 0)
+                if not opened_at or side not in ("LONG", "SHORT"):
                     continue
-
-                change_pct, executable_exit = await _real_executable_change_pct_async(coin, entry_price, side)
-                canonical = _canonical(coin).upper()
-                fast_stop = REAL_GRAM_FAST_STOP_PCT if canonical == "GRAM" else REAL_FAST_STOP_PCT
-                reason = None
-                if change_pct <= -abs(fast_stop):
-                    reason = f"fast-stop -{fast_stop:.4f}% observed {change_pct:.4f}%"
-                elif change_pct <= -abs(REAL_SOFT_STOP_PCT):
-                    reason = f"soft-stop -{REAL_SOFT_STOP_PCT:.4f}% observed {change_pct:.4f}%"
-                elif canonical == "GRAM" and change_pct <= -abs(REAL_GRAM_STALE_SOFT_STOP_PCT):
-                    reason = f"gram-soft -{REAL_GRAM_STALE_SOFT_STOP_PCT:.4f}% observed {change_pct:.4f}%"
-
-                if reason:
-                    print(f"[FAST] CLOSE {coin}: {reason} executable={executable_exit}")
-                    b_price = _binance_ws_prices.get(f"{_canonical(coin)}USDT") or 0
-                    await _do_close_async(coin, executable_exit, b_price, reason)
+                age = time.time() - opened_at
+                if age < MAX_ACTIVE_TRADE_SECONDS:
+                    continue
+                ob = await _fresh_orderbook_summary_async(coin, allow_rest=False)
+                binance_bid, binance_ask = _binance_bid_ask(f"{_canonical(coin)}USDT")
+                if not ob or not binance_bid or not binance_ask:
+                    continue
+                executable_exit = float(ob["bid"]) if side == "LONG" else float(ob["ask"])
+                b_price = binance_bid if side == "LONG" else binance_ask
+                reason = f"emergency-timeout {age:.2f}s"
+                print(f"[FAST] CLOSE {coin}: {reason} executable={executable_exit}")
+                await _do_close_async(coin, executable_exit, b_price, reason)
             await asyncio.sleep(FAST_GUARD_INTERVAL)
         except Exception as e:
             print(f"[FAST] guard error: {e}")
