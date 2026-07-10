@@ -4,6 +4,7 @@ import threading
 import functools
 import math
 import random
+import os
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import asynccontextmanager
@@ -66,6 +67,9 @@ SPREAD_REFRESH_INTERVAL = 10
 ORDERBOOK_MIN_FILL_RATIO = 1.05
 ORDERBOOK_PREFLIGHT_MAX_AGE = 0.5
 ORDERBOOK_ENTRY_LEVELS = 2
+WS_HEARTBEAT_INTERVAL = 5.0
+WS_PONG_TIMEOUT = 2.0
+WS_STALE_SYMBOL_TIMEOUT = 2.0
 REAL_ENTRY_EDGE_BUFFER_PCT = 0
 REAL_GRAM_SHORT_EDGE_BUFFER_PCT = 0
 REAL_MIN_CONVERGENCE_PNL_PCT = -0.02
@@ -523,6 +527,7 @@ _cache = {
 _updater_thread: asyncio.Task | None = None
 _fast_guard_thread: asyncio.Task | None = None
 _fast_guard_closing: set[str] = set()
+_background_tasks: set[asyncio.Task] = set()
 
 _paper_account = PaperAccount()
 _paper2_account = PaperAccount(
@@ -953,15 +958,59 @@ def _format_ts(ts: float | int | None) -> str:
     return datetime.fromtimestamp(float(ts)).strftime("%Y-%m-%d %H:%M:%S")
 
 
+def _format_ts_ms(ts: float | int | None) -> str:
+    if not ts:
+        return ""
+    dt = datetime.fromtimestamp(float(ts))
+    return dt.strftime("%Y-%m-%d %H:%M:%S.") + f"{int(dt.microsecond / 1000):03d}"
+
+
+def _payload_ms_to_ts(value) -> float | None:
+    if value in (None, ""):
+        return None
+    try:
+        raw = float(value)
+    except (TypeError, ValueError):
+        return None
+    if raw <= 0:
+        return None
+    return raw / 1000 if raw > 1_000_000_000_000 else raw
+
+
+def _first_payload_ts(payload: dict, *keys: str) -> float | None:
+    for key in keys:
+        ts = _payload_ms_to_ts(payload.get(key))
+        if ts:
+            return ts
+    return None
+
+
+def _market_timing_text(exchange: str, received_ts: float | None, server_ts: float | None = None) -> str:
+    now_ts = time.time()
+    recv_age_ms = (now_ts - received_ts) * 1000 if received_ts else None
+    server_lag_ms = (received_ts - server_ts) * 1000 if received_ts and server_ts else None
+    recv_age = "n/a" if recv_age_ms is None else f"{recv_age_ms:.0f}ms"
+    received_at = _format_ts_ms(received_ts) or "-"
+    if server_lag_ms is None:
+        return f"{exchange}_recv={received_at} age={recv_age}"
+    server_at = _format_ts_ms(server_ts) or "-"
+    return f"{exchange}_recv={received_at} age={recv_age} server={server_at} net_lag={server_lag_ms:.0f}ms"
+
+
 def _binance_book_debug(symbol: str = "GRAMUSDT") -> dict:
     now_ts = time.time()
     ts = _binance_books_ts.get(symbol, 0.0)
     book = _binance_books.get(symbol) or {}
+    server_ts = book.get("event_ts") or book.get("transaction_ts")
     return {
         "symbol": symbol,
         "book_count": len(_binance_books),
         "last_update_ts": ts,
         "last_update_at": _format_ts(ts),
+        "last_received_at": _format_ts_ms(book.get("received_ts") or ts),
+        "event_at": _format_ts_ms(book.get("event_ts")),
+        "transaction_at": _format_ts_ms(book.get("transaction_ts")),
+        "server_lag_ms": round((ts - server_ts) * 1000, 1) if ts and server_ts else None,
         "age_seconds": round(now_ts - ts, 3) if ts else None,
         "bid": book.get("bid"),
         "ask": book.get("ask"),
@@ -980,12 +1029,17 @@ def _mexc_depth_debug(symbol: str = "GRAM") -> dict:
     ts = _mexc_ws_depth_ts.get(coin, 0.0)
     top_ts = _mexc_ws_tops_ts.get(coin, 0.0)
     ob = _mexc_ws_depths.get(coin) or {}
+    server_ts = ob.get("event_ts") or ob.get("server_ts")
     return {
         "symbol": f"{coin}_USDT",
         "depth_count": len(_mexc_ws_depths),
         "top_count": len(_mexc_ws_tops),
         "top_last_update_ts": top_ts,
         "top_last_update_at": _format_ts(top_ts),
+        "top_received_at": _format_ts_ms(ob.get("received_ts") or top_ts),
+        "event_at": _format_ts_ms(ob.get("event_ts")),
+        "server_at": _format_ts_ms(ob.get("server_ts")),
+        "server_lag_ms": round((top_ts - server_ts) * 1000, 1) if top_ts and server_ts else None,
         "top_age_seconds": round(now_ts - top_ts, 3) if top_ts else None,
         "last_update_ts": ts,
         "last_update_at": _format_ts(ts),
@@ -1002,6 +1056,40 @@ def _mexc_depth_debug(symbol: str = "GRAM") -> dict:
 def _ws_symbols_snapshot() -> tuple[str, ...]:
     with _market_ws_lock:
         return tuple(sorted(_market_ws_symbols))
+
+
+def _stale_symbols(timestamps: dict[str, float], symbols: tuple[str, ...],
+                   max_age: float = WS_STALE_SYMBOL_TIMEOUT,
+                   mapper=None) -> list[str]:
+    now_ts = time.time()
+    result = []
+    for symbol in symbols:
+        key = mapper(symbol) if mapper else symbol
+        ts = timestamps.get(key, 0.0)
+        if not ts or now_ts - ts > max_age:
+            result.append(str(key))
+    return result
+
+
+def _clear_mexc_market_cache(symbols: tuple[str, ...]):
+    for sym in symbols:
+        _mexc_ws_prices.pop(sym, None)
+        _mexc_ws_prices_ts.pop(sym, None)
+        _mexc_ws_tops.pop(sym, None)
+        _mexc_ws_tops_ts.pop(sym, None)
+        _mexc_ws_depths.pop(sym, None)
+        _mexc_ws_depth_ts.pop(sym, None)
+        _spreads.pop(sym, None)
+        _spread_updated_at.pop(sym, None)
+
+
+def _clear_binance_market_cache(symbols: tuple[str, ...]):
+    for sym in symbols:
+        key = f"{_canonical(sym)}USDT"
+        _binance_books.pop(key, None)
+        _binance_books_ts.pop(key, None)
+        _binance_ws_prices.pop(key, None)
+        _binance_ws_prices_ts.pop(key, None)
 
 
 def _fresh_ws_prices(cache: dict[str, float], timestamps: dict[str, float],
@@ -1056,6 +1144,9 @@ def _mexc_book_snapshot(ob: dict | None) -> dict:
         "ask": ob.get("ask"),
         "bid_qty": ob.get("bid_qty_2", ob.get("bid_qty")),
         "ask_qty": ob.get("ask_qty_2", ob.get("ask_qty")),
+        "received_ts": ob.get("received_ts"),
+        "event_ts": ob.get("event_ts"),
+        "server_ts": ob.get("server_ts"),
     }
 
 
@@ -1101,7 +1192,8 @@ def _depth_summary_from_levels(symbol: str, asks: list, bids: list) -> dict | No
     }
 
 
-def _mexc_top_summary(symbol: str, bid: float, ask: float, previous: dict | None = None) -> dict | None:
+def _mexc_top_summary(symbol: str, bid: float, ask: float, previous: dict | None = None,
+                      received_ts: float | None = None, server_ts: float | None = None) -> dict | None:
     if bid <= 0 or ask <= bid:
         return None
     spread_amount = ask - bid
@@ -1111,7 +1203,10 @@ def _mexc_top_summary(symbol: str, bid: float, ask: float, previous: dict | None
         "ask": ask,
         "spread_amount": round(spread_amount, 8),
         "spread_pct": round(spread_amount / bid * 100, 3),
+        "received_ts": received_ts or time.time(),
     })
+    if server_ts:
+        ob["server_ts"] = server_ts
     return ob
 
 
@@ -1130,21 +1225,30 @@ async def _mexc_market_ws_loop():
             await asyncio.sleep(1)
             continue
         try:
-            async with websockets.connect("wss://contract.mexc.com/edge", ping_interval=None, max_queue=256) as ws:
+            async with websockets.connect("wss://contract.mexc.com/edge", ping_interval=None, max_queue=32) as ws:
                 current_symbols = symbols
                 for sym in current_symbols:
                     await ws.send(json.dumps({"method": "sub.ticker", "param": {"symbol": f"{sym}_USDT"}, "gzip": False}))
-                    await ws.send(json.dumps({"method": "sub.depth", "param": {"symbol": f"{sym}_USDT"}, "gzip": False}))
+                    _mexc_ws_depths.pop(sym, None)
+                    _mexc_ws_depth_ts.pop(sym, None)
                 last_ping = time.time()
+                connected_at = last_ping
                 print(f"[WS] MEXC market connected: {len(current_symbols)} symbols")
                 while True:
                     if _ws_symbols_snapshot() != current_symbols:
                         break
-                    if time.time() - last_ping >= 15:
-                        await ws.send(json.dumps({"method": "ping"}))
+                    now_loop = time.time()
+                    if now_loop - last_ping >= WS_HEARTBEAT_INTERVAL:
+                        pong = await ws.ping()
+                        await asyncio.wait_for(pong, timeout=WS_PONG_TIMEOUT)
                         last_ping = time.time()
+                    if now_loop - connected_at > WS_STALE_SYMBOL_TIMEOUT:
+                        stale = _stale_symbols(_mexc_ws_depth_ts, current_symbols)
+                        if stale:
+                            _clear_mexc_market_cache(current_symbols)
+                            raise ConnectionError(f"MEXC stale top-of-book >{WS_STALE_SYMBOL_TIMEOUT}s: {', '.join(stale[:6])}")
                     try:
-                        raw = await asyncio.wait_for(ws.recv(), timeout=2)
+                        raw = await asyncio.wait_for(ws.recv(), timeout=1)
                     except asyncio.TimeoutError:
                         continue
                     msg = json.loads(raw)
@@ -1163,6 +1267,8 @@ async def _mexc_market_ws_loop():
                                 bid1,
                                 ask1,
                                 _mexc_ws_depths.get(sym),
+                                received_ts=now_ts,
+                                server_ts=_first_payload_ts(data, "E", "T", "t", "ts", "timestamp", "time"),
                             )
                             if top:
                                 _mexc_ws_tops[sym] = top
@@ -1185,6 +1291,8 @@ async def _mexc_market_ws_loop():
                                 "bid_qty": ob.get("bid_qty"),
                                 "ask_qty": ob.get("ask_qty"),
                                 "depth_version": data.get("version"),
+                                "depth_received_ts": now_ts,
+                                "depth_server_ts": _first_payload_ts(data, "E", "T", "t", "ts", "timestamp", "time"),
                             })
                             if sym in _mexc_ws_tops:
                                 _mexc_ws_depths[sym] = existing
@@ -1210,11 +1318,12 @@ async def _binance_market_ws_loop():
         streams = [f"{_canonical(s).lower()}usdt@bookTicker" for s in symbols]
         url = "wss://fstream.binance.com/stream?streams=" + "/".join(streams)
         try:
-            async with websockets.connect(url, ping_interval=20, ping_timeout=10, max_queue=256) as ws:
+            async with websockets.connect(url, ping_interval=None, max_queue=32) as ws:
                 current_symbols = symbols
                 subscribed = [f"{_canonical(s).upper()}USDT" for s in current_symbols]
+                connected_at = time.time()
                 _binance_ws_diag.update({
-                    "last_connected_at": time.time(),
+                    "last_connected_at": connected_at,
                     "last_stream_url": url,
                     "subscribed_symbols": subscribed,
                     "gram_in_stream_url": "GRAMUSDT" in subscribed and "gramusdt@bookTicker" in url,
@@ -1223,10 +1332,28 @@ async def _binance_market_ws_loop():
                     f"[WS] Binance market connected: {len(current_symbols)} symbols | "
                     f"GRAMUSDT in stream={_binance_ws_diag['gram_in_stream_url']}"
                 )
+                last_ping = time.time()
                 while True:
                     if _ws_symbols_snapshot() != current_symbols:
                         break
-                    raw = await ws.recv()
+                    now_loop = time.time()
+                    if now_loop - last_ping >= WS_HEARTBEAT_INTERVAL:
+                        pong = await ws.ping()
+                        await asyncio.wait_for(pong, timeout=WS_PONG_TIMEOUT)
+                        last_ping = time.time()
+                    if now_loop - connected_at > WS_STALE_SYMBOL_TIMEOUT:
+                        stale = _stale_symbols(
+                            _binance_books_ts,
+                            current_symbols,
+                            mapper=lambda s: f"{_canonical(s)}USDT",
+                        )
+                        if stale:
+                            _clear_binance_market_cache(current_symbols)
+                            raise ConnectionError(f"Binance stale bookTicker >{WS_STALE_SYMBOL_TIMEOUT}s: {', '.join(stale[:6])}")
+                    try:
+                        raw = await asyncio.wait_for(ws.recv(), timeout=1)
+                    except asyncio.TimeoutError:
+                        continue
                     msg = json.loads(raw)
                     data = msg.get("data") or msg
                     symbol = data.get("s")
@@ -1236,7 +1363,13 @@ async def _binance_market_ws_loop():
                         bid_f = float(bid)
                         ask_f = float(ask)
                         now_ts = time.time()
-                        _binance_books[symbol] = {"bid": bid_f, "ask": ask_f}
+                        _binance_books[symbol] = {
+                            "bid": bid_f,
+                            "ask": ask_f,
+                            "received_ts": now_ts,
+                            "event_ts": _first_payload_ts(data, "E"),
+                            "transaction_ts": _first_payload_ts(data, "T"),
+                        }
                         _binance_books_ts[symbol] = now_ts
                         _binance_ws_prices[symbol] = (bid_f + ask_f) / 2
                         _binance_ws_prices_ts[symbol] = now_ts
@@ -1355,7 +1488,7 @@ async def _mexc_private_ws_loop():
         return
     while True:
         try:
-            async with websockets.connect("wss://contract.mexc.com/edge", ping_interval=None, max_queue=512) as ws:
+            async with websockets.connect("wss://contract.mexc.com/edge", ping_interval=None, max_queue=128) as ws:
                 _mexc_private_ws_diag.update({
                     "last_connected_at": time.time(),
                     "logged_in": False,
@@ -1374,8 +1507,9 @@ async def _mexc_private_ws_loop():
                     if _mexc_private_ws_diag.get("logged_in") and symbols != current_symbols:
                         await _mexc_private_ws_apply_filter(ws, symbols)
                         current_symbols = symbols
-                    if time.time() - last_ping >= 15:
-                        await ws.send(json.dumps({"method": "ping"}))
+                    if time.time() - last_ping >= WS_HEARTBEAT_INTERVAL:
+                        pong = await ws.ping()
+                        await asyncio.wait_for(pong, timeout=WS_PONG_TIMEOUT)
                         last_ping = time.time()
                     try:
                         raw = await asyncio.wait_for(ws.recv(), timeout=2)
@@ -1935,6 +2069,13 @@ def _float_value(payload: dict, *keys: str, default: float = 0.0) -> float:
     return default
 
 
+def _schedule_background(coro):
+    task = asyncio.create_task(coro)
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+    return task
+
+
 def _save_real_close(record: dict, exchange_pos: dict | None = None):
     global _trade_stats
     exchange_pos = exchange_pos or {}
@@ -2074,12 +2215,12 @@ async def _sync_pending_real_closes_async(force: bool = False):
     for record in _pending_real_closes:
         match = by_id.get(str(record.get("position_id")))
         if match:
-            await asyncio.to_thread(_save_real_close, record, match)
+            _schedule_background(asyncio.to_thread(_save_real_close, record, match))
             continue
         record["attempts"] = record.get("attempts", 0) + 1
         if force or record["attempts"] >= 3:
             print(f"[EXIT] MEXC history missing {record['coin']} positionId={record.get('position_id')}; saving local PnL fallback")
-            await asyncio.to_thread(_save_real_close, record, None)
+            _schedule_background(asyncio.to_thread(_save_real_close, record, None))
         else:
             remaining.append(record)
 
@@ -2146,7 +2287,9 @@ async def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[
             side = entry_info.get("side")
             side = (side or "").upper()
             exit_ob = await _fresh_orderbook_summary_async(coin, allow_rest=False)
-            binance_bid, binance_ask = _binance_bid_ask(f"{_canonical(coin)}USDT")
+            binance_symbol = f"{_canonical(coin)}USDT"
+            binance_book = _binance_book(binance_symbol)
+            binance_bid, binance_ask = _binance_bid_ask(binance_symbol)
             if not exit_ob or not binance_bid or not binance_ask or side not in ("LONG", "SHORT"):
                 continue
 
@@ -2154,10 +2297,20 @@ async def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[
             mexc_ask = float(exit_ob["ask"])
             executable_exit = mexc_bid if side == "LONG" else mexc_ask
             exit_binance_ref = binance_bid if side == "LONG" else binance_ask
+            mexc_timing = _market_timing_text(
+                "MEXC",
+                exit_ob.get("received_ts") or _mexc_ws_depth_ts.get(coin),
+                exit_ob.get("server_ts") or exit_ob.get("event_ts"),
+            )
+            binance_timing = _market_timing_text(
+                "BINANCE",
+                (binance_book or {}).get("received_ts") or _binance_books_ts.get(binance_symbol),
+                (binance_book or {}).get("event_ts") or (binance_book or {}).get("transaction_ts"),
+            )
 
             if ot and age >= MAX_ACTIVE_TRADE_SECONDS:
                 reason = f"emergency-timeout {age:.2f}s"
-                print(f"[EXIT] {coin}: {reason} -> forced market exit")
+                print(f"[EXIT] {coin}: {reason} -> forced market exit | {mexc_timing} | {binance_timing}")
                 await _do_close_async(coin, executable_exit, exit_binance_ref, reason)
                 continue
 
@@ -2173,7 +2326,8 @@ async def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[
                 reason = "convergence"
                 print(
                     f"[EXIT] {coin}: {reason} raw_spread={current_spread:.8f} "
-                    f"target={float(target_exit_spread):.8f} age={age:.2f}s"
+                    f"target={float(target_exit_spread):.8f} age={age:.2f}s | "
+                    f"{mexc_timing} | {binance_timing}"
                 )
                 await _do_close_async(coin, executable_exit, exit_binance_ref, reason)
                 continue
@@ -2196,6 +2350,7 @@ async def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[
                 print(f"[TRADE] SKIP {coin}: {spread_reason}")
                 continue
             binance_symbol = f"{_canonical(coin)}USDT"
+            binance_book = _binance_book(binance_symbol)
             binance_bid, binance_ask = _binance_bid_ask(binance_symbol)
             if not binance_bid or not binance_ask:
                 _log_binance_book_unavailable(binance_symbol, coin)
@@ -2203,6 +2358,16 @@ async def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[
 
             mexc_ask = float(ob["ask"])
             mexc_bid = float(ob["bid"])
+            mexc_timing = _market_timing_text(
+                "MEXC",
+                ob.get("received_ts") or _mexc_ws_depth_ts.get(coin),
+                ob.get("server_ts") or ob.get("event_ts"),
+            )
+            binance_timing = _market_timing_text(
+                "BINANCE",
+                (binance_book or {}).get("received_ts") or _binance_books_ts.get(binance_symbol),
+                (binance_book or {}).get("event_ts") or (binance_book or {}).get("transaction_ts"),
+            )
             min_spread_entry = await _min_spread_entry_async(coin)
             raw_long_delta = _raw_entry_delta("LONG", mexc_bid, mexc_ask, binance_bid, binance_ask)
             raw_short_delta = _raw_entry_delta("SHORT", mexc_bid, mexc_ask, binance_bid, binance_ask)
@@ -2315,7 +2480,7 @@ async def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[
                     _daily_trades += 1
                     pending_open_coins.add(coin)
                     print(f"[ENTER] SENT {label} {coin} | raw_spread={initial_spread:.8f} min={min_spread_entry:.8f} target_exit={target_exit_spread:.8f} | edge={effective_edge_pct:.4f}% | score={score:.2f} | MEXC bid/ask={mexc_bid}/{mexc_ask} BINANCE bid/ask={binance_bid}/{binance_ask} "
-                          f"| margin=${margin:.2f} cross={leverage}x vol={vol}")
+                          f"| {mexc_timing} | {binance_timing} | margin=${margin:.2f} cross={leverage}x vol={vol}")
                 else:
                     msg = resp.get('msg', resp.get('message', 'невідома помилка'))
                     if str(resp.get("code", "")) == "10014":
@@ -3825,6 +3990,9 @@ def shutdown_cleanup():
 
 async def start_updater():
     global _updater_thread, _fast_guard_thread
+    if os.getenv("DASHBOARD_ONLY", "false").lower() == "true":
+        print("[DASHBOARD] DASHBOARD_ONLY=true — live trading core is not started in this process")
+        return
     if is_auth_configured():
         print(f"[DASHBOARD] WEB_TOKEN знайдено, авторизація через MEXC web token")
     else:

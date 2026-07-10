@@ -498,3 +498,64 @@ Verification:
 ```text
 python -m py_compile web_dashboard.py db.py exchange\binance.py
 ```
+
+## 2026-07-10 12:45:00 +03:00
+
+Live runtime hardening against asyncio backpressure and half-open WebSocket connections.
+
+Event loop protection:
+
+- File logging is now queue-based.
+- Trading code can still call the existing `print` wrapper, but the call only enqueues the log record; disk writes are handled by a separate logging listener thread.
+- Real trade persistence no longer blocks the live async loop:
+  - close records are still matched against MEXC history,
+  - `_save_real_close` runs via a background task/thread,
+  - PostgreSQL `save_trade` and CSV export are no longer awaited by the live trading loop.
+
+WebSocket heartbeat:
+
+- Market WebSockets use explicit ping/pong instead of passive socket assumptions.
+- Heartbeat interval:
+
+```text
+WS_HEARTBEAT_INTERVAL = 5s
+```
+
+- Pong timeout:
+
+```text
+WS_PONG_TIMEOUT = 2s
+```
+
+- If pong is not received in time, the connection is broken and the client reconnects.
+
+Half-open and frozen-cache protection:
+
+- Binance market stream uses manual heartbeat with `ping_interval=None`.
+- MEXC market stream uses manual heartbeat with `ping_interval=None`.
+- MEXC private stream also uses the same ping/pong timeout.
+- If a selected symbol has no fresh local top-of-book update for more than:
+
+```text
+WS_STALE_SYMBOL_TIMEOUT = 2s
+```
+
+then the bot:
+
+- clears the local cache for that exchange,
+- treats the WebSocket as dead,
+- forces reconnect.
+
+Market-data stream load reduction:
+
+- Binance live market data remains `bookTicker`.
+- MEXC live market data now uses the light `sub.ticker` top-of-book stream for bid/ask.
+- MEXC `sub.depth` is no longer subscribed for live entry data, reducing queue pressure and avoiding old incremental depth messages affecting execution decisions.
+
+Process separation note:
+
+- The immediate hardening removes blocking disk/DB work from the live async path and protects stale WS caches.
+- A separate process entrypoint now exists: `live_trading_core.py`.
+- `live_trading_core.py` starts the live updater, market WebSockets, fast guard, and trading loop without starting Uvicorn or serving the dashboard.
+- The dashboard process can be started with `DASHBOARD_ONLY=true` to avoid starting the live trading core inside the web process.
+- Full dashboard/core state and command sharing should be implemented as a follow-up with an explicit IPC/Redis protocol, so the dashboard can control the core without shared in-memory globals.

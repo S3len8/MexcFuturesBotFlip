@@ -1,11 +1,15 @@
 import logging
 import os
+import queue
+import atexit
 from logging.handlers import RotatingFileHandler
+from logging.handlers import QueueHandler, QueueListener
 from pathlib import Path
 
 
 LOG_DIR = Path(os.getenv("BOT_LOG_DIR", "logs"))
 LOG_FILE = LOG_DIR / os.getenv("BOT_LOG_FILE", "bot.log")
+_listener: QueueListener | None = None
 
 
 class SafeRotatingFileHandler(RotatingFileHandler):
@@ -21,6 +25,7 @@ class SafeRotatingFileHandler(RotatingFileHandler):
 
 
 def setup_logging(level: str | None = None) -> None:
+    global _listener
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     logging.raiseExceptions = False
     log_level = getattr(logging, (level or os.getenv("LOG_LEVEL", "INFO")).upper(), logging.INFO)
@@ -41,8 +46,15 @@ def setup_logging(level: str | None = None) -> None:
     )
     file_handler.setFormatter(formatter)
 
+    log_queue: queue.SimpleQueue = queue.SimpleQueue()
+    queue_handler = QueueHandler(log_queue)
+    queue_handler.setLevel(log_level)
+    _listener = QueueListener(log_queue, file_handler, respect_handler_level=True)
+    _listener.start()
+    atexit.register(_listener.stop)
+
     root.handlers.clear()
-    root.addHandler(file_handler)
+    root.addHandler(queue_handler)
     root.setLevel(log_level)
     root._cryptobot_logging_ready = True
 
