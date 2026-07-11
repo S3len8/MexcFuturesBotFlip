@@ -630,3 +630,10 @@ Core lifecycle:
 - The core is not tied to the dashboard event loop or dashboard process lifetime.
 - If the dashboard process itself shuts down normally, it performs cleanup and terminates the core process by `live_trading_core.pid`.
 - Pause/Resume are trading-state commands; dashboard process shutdown is a hard cleanup for all child processes.
+# Entry liquidity and anti-spam guard
+
+- Real entries use FOK limit orders at the current executable best MEXC price.
+- Requested size is capped by balance-based sizing, the configured risk cap, and 65% of the fresh best-level MEXC depth.
+- If the resulting order value is below the MEXC minimum of 5 USDT, no submit request is sent.
+- Each symbol and direction gets one submit attempt per divergence episode. After any response or network error, the signal must first fall below 50% of its trigger before another attempt is armed.
+- All submit attempts, including rejected attempts, count toward the global limit of 8 attempts per minute.

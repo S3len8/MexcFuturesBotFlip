@@ -10,5 +10,8 @@
   "manual_position_value_enabled": true,
   "manual_position_value_usdt": 40,
   "use_paper2_preset_for_real": true,
-  "fetch_trade_coins_only": true
+  "fetch_trade_coins_only": true,
+  "entry_depth_fraction": 0.65,
+  "entry_signal_reset_ratio": 0.5,
+  "max_submit_attempts_per_minute": 8
 }

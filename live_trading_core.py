@@ -69,9 +69,11 @@ PRICE_TICKS = {
     "GRAM": {"mexc": 0.0001, "binance": 0.001},
 }
 SPREAD_REFRESH_INTERVAL = 10
-ORDERBOOK_MIN_FILL_RATIO = 1.05
+ORDERBOOK_DEPTH_FRACTION = 0.65
 ORDERBOOK_PREFLIGHT_MAX_AGE = 0.5
 ORDERBOOK_ENTRY_LEVELS = 2
+ENTRY_SIGNAL_RESET_RATIO = 0.50
+MAX_SUBMIT_ATTEMPTS_PER_MINUTE = 8
 WS_HEARTBEAT_INTERVAL = 10.0
 WS_PONG_TIMEOUT = 2.0
 WS_STALE_SYMBOL_TIMEOUT = 5.0
@@ -227,6 +229,9 @@ DEFAULT_SETTINGS = {
     "manual_position_value_usdt": 0,
     "use_paper2_preset_for_real": False,
     "fetch_trade_coins_only": False,
+    "entry_depth_fraction": ORDERBOOK_DEPTH_FRACTION,
+    "entry_signal_reset_ratio": ENTRY_SIGNAL_RESET_RATIO,
+    "max_submit_attempts_per_minute": MAX_SUBMIT_ATTEMPTS_PER_MINUTE,
 }
 PAPER2_REAL_PRESET = {
     "margin_fraction": 0.50,
@@ -658,6 +663,9 @@ _fee_kill_triggered = False
 _fee_kill_reason = ""
 _session_order_count = 0
 _real_order_times_hour: deque = deque()
+_real_submit_attempt_times: deque = deque()
+_entry_signal_armed: dict[str, bool] = {}
+_entry_inflight: set[str] = set()
 
 ENTRY_THRESHOLDS.update({
     "GRAM": 0.0003,
@@ -733,6 +741,8 @@ def _record_real_order():
 def _reset_order_budget():
     global _session_order_count
     _session_order_count = 0
+    _real_submit_attempt_times.clear()
+    _entry_inflight.clear()
     _real_order_times_hour.clear()
 
 
@@ -745,6 +755,38 @@ def _can_open_by_order_budget(settings: dict) -> tuple[bool, str]:
     if hourly_count + 2 > hourly_limit:
         return False, f"hourly order limit {hourly_limit}"
     return True, ""
+
+
+def _entry_signal_key(coin: str, side_label: str) -> str:
+    return f"{_canonical(coin).upper()}:{side_label.upper()}"
+
+
+def _refresh_entry_signal_arms(coin: str, long_delta: float, short_delta: float,
+                               trigger_delta: float, settings: dict) -> None:
+    reset_ratio = min(0.90, max(0.05, float(settings.get(
+        "entry_signal_reset_ratio", ENTRY_SIGNAL_RESET_RATIO
+    ))))
+    reset_delta = trigger_delta * reset_ratio
+    if long_delta < reset_delta:
+        _entry_signal_armed[_entry_signal_key(coin, "LONG")] = True
+    if short_delta < reset_delta:
+        _entry_signal_armed[_entry_signal_key(coin, "SHORT")] = True
+
+
+def _can_submit_entry_attempt(settings: dict) -> tuple[bool, str]:
+    now_ts = time.time()
+    while _real_submit_attempt_times and _real_submit_attempt_times[0] < now_ts - 60:
+        _real_submit_attempt_times.popleft()
+    limit = max(1, int(settings.get(
+        "max_submit_attempts_per_minute", MAX_SUBMIT_ATTEMPTS_PER_MINUTE
+    )))
+    if len(_real_submit_attempt_times) >= limit:
+        return False, f"submit attempt limit {limit}/min"
+    return True, ""
+
+
+def _record_submit_attempt() -> None:
+    _real_submit_attempt_times.append(time.time())
 
 
 def _real_effective_settings() -> dict:
@@ -1229,8 +1271,8 @@ def _mexc_book_snapshot(ob: dict | None) -> dict:
     return {
         "bid": ob.get("bid"),
         "ask": ob.get("ask"),
-        "bid_qty": ob.get("bid_qty_2", ob.get("bid_qty")),
-        "ask_qty": ob.get("ask_qty_2", ob.get("ask_qty")),
+        "bid_qty": ob.get("bid_qty_1", ob.get("bid_qty_2", ob.get("bid_qty"))),
+        "ask_qty": ob.get("ask_qty_1", ob.get("ask_qty_2", ob.get("ask_qty"))),
         "received_ts": ob.get("received_ts"),
         "event_ts": ob.get("event_ts"),
         "server_ts": ob.get("server_ts"),
@@ -1267,6 +1309,8 @@ def _depth_summary_from_levels(symbol: str, asks: list, bids: list) -> dict | No
         return None
     spread_amount = best_ask - best_bid
     spread_pct = round(spread_amount / best_bid * 100, 3)
+    ask_levels = [(_price(level), _qty(level)) for level in clean_asks[:ORDERBOOK_ENTRY_LEVELS]]
+    bid_levels = [(_price(level), _qty(level)) for level in clean_bids[:ORDERBOOK_ENTRY_LEVELS]]
     return {
         "bid": best_bid,
         "ask": best_ask,
@@ -1274,8 +1318,12 @@ def _depth_summary_from_levels(symbol: str, asks: list, bids: list) -> dict | No
         "spread_pct": spread_pct,
         "bid_qty_2": round(sum(_qty(b) for b in clean_bids[:2]), 4),
         "ask_qty_2": round(sum(_qty(a) for a in clean_asks[:2]), 4),
+        "bid_qty_1": round(_qty(clean_bids[0]), 4),
+        "ask_qty_1": round(_qty(clean_asks[0]), 4),
         "bid_qty": round(sum(_qty(b) for b in clean_bids[:5]), 4),
         "ask_qty": round(sum(_qty(a) for a in clean_asks[:5]), 4),
+        "ask_levels": ask_levels,
+        "bid_levels": bid_levels,
     }
 
 
@@ -1386,8 +1434,12 @@ async def _mexc_market_ws_loop():
                             existing.update({
                                 "bid_qty_2": ob.get("bid_qty_2"),
                                 "ask_qty_2": ob.get("ask_qty_2"),
+                                "bid_qty_1": ob.get("bid_qty_1"),
+                                "ask_qty_1": ob.get("ask_qty_1"),
                                 "bid_qty": ob.get("bid_qty"),
                                 "ask_qty": ob.get("ask_qty"),
+                                "ask_levels": ob.get("ask_levels"),
+                                "bid_levels": ob.get("bid_levels"),
                                 "depth_version": data.get("version"),
                                 "depth_received_ts": now_ts,
                                 "depth_server_ts": _first_payload_ts(data, "E", "T", "t", "ts", "timestamp", "time"),
@@ -2110,17 +2162,19 @@ def _orderbook_sized_entry(coin: str, side_label: str, requested_vol: float) -> 
     if not ob:
         return False, 0.0, "стакан недоступний", None
 
-    side_qty_key = "ask_qty_2" if side_label == "LONG" else "bid_qty_2"
+    side_qty_key = "ask_qty_1" if side_label == "LONG" else "bid_qty_1"
     available = float(ob.get(side_qty_key) or 0)
-    required = requested_vol * ORDERBOOK_MIN_FILL_RATIO
-    if available >= required:
+    depth_fraction = float(_settings.get("entry_depth_fraction", ORDERBOOK_DEPTH_FRACTION))
+    safe_capacity = available * min(0.90, max(0.10, depth_fraction))
+    if requested_vol <= safe_capacity:
         return True, requested_vol, "", ob
 
     symbol = f"{coin}_USDT"
     contract = get_contract_size(symbol)
     min_vol = float(contract.get("minVol", 1))
     vol_scale = int(contract.get("volScale", 0))
-    adjusted_vol = max(0.0, round(available / ORDERBOOK_MIN_FILL_RATIO, vol_scale))
+    factor = 10 ** max(0, vol_scale)
+    adjusted_vol = math.floor(max(0.0, safe_capacity) * factor + 1e-12) / factor
     if adjusted_vol < min_vol:
         return (
             False,
@@ -2148,20 +2202,20 @@ async def _orderbook_sized_entry_async(coin: str, side_label: str, requested_vol
     if not ob:
         return False, 0.0, "стакан недоступний", None
 
-    side_qty_key = "ask_qty_2" if side_label == "LONG" else "bid_qty_2"
+    side_qty_key = "ask_qty_1" if side_label == "LONG" else "bid_qty_1"
     available = float(ob.get(side_qty_key) or 0)
-    required = requested_vol * ORDERBOOK_MIN_FILL_RATIO
-    if not allow_rest:
-        return True, requested_vol, "", ob
+    depth_fraction = float(_settings.get("entry_depth_fraction", ORDERBOOK_DEPTH_FRACTION))
+    safe_capacity = available * min(0.90, max(0.10, depth_fraction))
 
-    if available >= required:
+    if requested_vol <= safe_capacity:
         return True, requested_vol, "", ob
 
     symbol = f"{coin}_USDT"
     contract = await get_contract_size_async(symbol)
     min_vol = float(contract.get("minVol", 1))
     vol_scale = int(contract.get("volScale", 0))
-    adjusted_vol = max(0.0, round(available / ORDERBOOK_MIN_FILL_RATIO, vol_scale))
+    factor = 10 ** max(0, vol_scale)
+    adjusted_vol = math.floor(max(0.0, safe_capacity) * factor + 1e-12) / factor
     if adjusted_vol < min_vol:
         return False, 0.0, f"стакан {side_qty_key}={available:.4f} < мінімум {min_vol} для входу", ob
 
@@ -2562,6 +2616,7 @@ async def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[
             min_spread_entry = await _min_spread_entry_async(coin)
             raw_long_delta = _raw_entry_delta("LONG", mexc_bid, mexc_ask, binance_bid, binance_ask)
             raw_short_delta = _raw_entry_delta("SHORT", mexc_bid, mexc_ask, binance_bid, binance_ask)
+            _refresh_entry_signal_arms(coin, raw_long_delta, raw_short_delta, min_spread_entry, s)
             if raw_long_delta >= min_spread_entry:
                 side_label = "LONG"
                 executable_entry = mexc_ask
@@ -2573,6 +2628,11 @@ async def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[
                 binance_entry_ref = binance_ask
                 initial_spread = raw_short_delta
             else:
+                continue
+            entry_signal_key = _entry_signal_key(coin, side_label)
+            if not _entry_signal_armed.get(entry_signal_key, True):
+                continue
+            if entry_signal_key in _entry_inflight:
                 continue
             target_exit_spread = initial_spread * EXIT_DECAY_FACTOR
             effective_deviation = initial_spread / executable_entry if executable_entry else 0.0
@@ -2622,11 +2682,16 @@ async def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[
                 leverage = min(50, max_lev)  # auto: макс. доступне до 50x
             if leverage < 1:
                 leverage = 1
+            risk_margin_cap = min(
+                float(s.get("max_margin_usdt", MAX_MARGIN_USDT)),
+                equity * float(s.get("margin_fraction", 0.50)),
+            )
+            risk_position_value_cap = max(0.0, risk_margin_cap * leverage)
             if manual_position_value > 0:
-                position_value = manual_position_value
+                position_value = min(manual_position_value, risk_position_value_cap)
                 margin = position_value / leverage
             else:
-                position_value = margin * leverage
+                position_value = min(margin * leverage, risk_position_value_cap)
             vol = calc_volume(sym, position_value, executable_entry)
             ok_book, sized_vol, book_reason, ob = await _orderbook_sized_entry_async(coin, side_label, vol, allow_rest=False)
             if not ok_book:
@@ -2643,12 +2708,22 @@ async def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[
             if not _trading_enabled:
                 print(f"[TRADE] SKIP {coin}: trading paused before order submit")
                 continue
+            attempt_ok, attempt_reason = _can_submit_entry_attempt(s)
+            if not attempt_ok:
+                print(f"[TRADE] SKIP {coin}: {attempt_reason}")
+                continue
             try:
+                _entry_signal_armed[entry_signal_key] = False
+                _entry_inflight.add(entry_signal_key)
+                _record_submit_attempt()
                 entry_book = _mexc_book_snapshot(ob)
                 side = 1 if side_label == "LONG" else 3
                 label = side_label
                 position_type = 1 if side == 1 else 2
-                resp = await submit_order_async(sym, side, vol, 0, order_type=5, open_type=2, leverage=leverage)
+                resp = await submit_order_async(
+                    sym, side, vol, executable_entry,
+                    order_type=4, open_type=2, leverage=leverage,
+                )
                 if resp.get("success"):
                     _record_real_order()
                     optimistic_position = {
@@ -2699,6 +2774,8 @@ async def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[
                     print(f"[TRADE] FAIL {label} {coin} | {msg} | код={resp.get('code', '?')} | vol={vol} price={m_price}")
             except Exception as e:
                 print(f"[TRADE] ERROR {coin} | exception: {e}")
+            finally:
+                _entry_inflight.discard(entry_signal_key)
 
     if missing_prices:
         print(f"[TRADE] Цикл: {missing_prices}/{len(coins)} монет без ціни (можливо проблема з API)")
