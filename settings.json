@@ -5,7 +5,7 @@
   "fee_kill_switch": true,
   "stale_timeout_sec": 60,
   "session_order_limit": 12000,
-  "max_orders_per_hour": 360,
+  "max_orders_per_hour": 60,
   "max_margin_usdt": 12.0,
   "manual_position_value_enabled": true,
   "manual_position_value_usdt": 40,
@@ -13,5 +13,7 @@
   "fetch_trade_coins_only": true,
   "entry_depth_fraction": 0.65,
   "entry_signal_reset_ratio": 0.5,
-  "max_submit_attempts_per_minute": 8
+  "max_submit_attempts_per_minute": 4,
+  "exit_retry_cooldown_sec": 5,
+  "mexc_10014_cooldown_sec": 900
 }

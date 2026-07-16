@@ -7,7 +7,7 @@ from logging.handlers import QueueHandler, QueueListener
 from pathlib import Path
 
 
-LOG_DIR = Path(os.getenv("BOT_LOG_DIR", "logs"))
+LOG_DIR = Path(os.getenv("BOT_LOG_DIR", "logs_paper_bot"))
 LOG_FILE = LOG_DIR / os.getenv("BOT_LOG_FILE", "bot.log")
 _listener: QueueListener | None = None
 

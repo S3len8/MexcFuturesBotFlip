@@ -25,12 +25,13 @@ logger = get_logger(__name__)
 print = lambda *args, **kwargs: log_print(logger, *args, **kwargs)
 
 HERE = Path(__file__).parent
+PAPER_LOG_DIR = HERE / "logs_paper_bot"
 LIVE_HTML = (HERE / "templates" / "live_dashboard.html").read_text(encoding="utf-8")
 TRADING_COINS_FILE = HERE / "trading_coins.json"
-PAPER2_TRADING_COINS_FILE = HERE / "paper2_trading_coins.json"
-PAPER3_TRADING_COINS_FILE = HERE / "paper3_trading_coins.json"
+PAPER2_TRADING_COINS_FILE = PAPER_LOG_DIR / "paper2_trading_coins.json"
+PAPER3_TRADING_COINS_FILE = PAPER_LOG_DIR / "paper3_trading_coins.json"
 SETTINGS_FILE = HERE / "settings.json"
-PAPER_SETTINGS_FILE = HERE / "paper_settings.json"
+PAPER_SETTINGS_FILE = PAPER_LOG_DIR / "paper_settings.json"
 CORE_PID_FILE = HERE / "live_trading_core.pid"
 CORE_SCRIPT = HERE / "live_trading_core.py"
 

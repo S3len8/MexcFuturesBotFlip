@@ -1,0 +1,6 @@
+{
+  "margin_per_trade": 5,
+  "leverage": 50,
+  "stop_loss_pct": -5,
+  "take_profit_pct": 5
+}

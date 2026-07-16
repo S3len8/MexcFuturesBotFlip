@@ -73,7 +73,9 @@ ORDERBOOK_DEPTH_FRACTION = 0.65
 ORDERBOOK_PREFLIGHT_MAX_AGE = 0.5
 ORDERBOOK_ENTRY_LEVELS = 2
 ENTRY_SIGNAL_RESET_RATIO = 0.50
-MAX_SUBMIT_ATTEMPTS_PER_MINUTE = 8
+MAX_SUBMIT_ATTEMPTS_PER_MINUTE = 4
+MEXC_10014_COOLDOWN_SECONDS = 900
+EXIT_RETRY_COOLDOWN_SECONDS = 5
 WS_HEARTBEAT_INTERVAL = 10.0
 WS_PONG_TIMEOUT = 2.0
 WS_STALE_SYMBOL_TIMEOUT = 5.0
@@ -91,8 +93,9 @@ MAX_OPEN_POSITIONS = 2
 
 TRADING_COINS_FILE = Path(__file__).parent / "trading_coins.json"
 SETTINGS_FILE = Path(__file__).parent / "settings.json"
-PAPER2_TRADING_COINS_FILE = Path(__file__).parent / "paper2_trading_coins.json"
-PAPER3_TRADING_COINS_FILE = Path(__file__).parent / "paper3_trading_coins.json"
+PAPER_LOG_DIR = Path(__file__).parent / "logs_paper_bot"
+PAPER2_TRADING_COINS_FILE = PAPER_LOG_DIR / "paper2_trading_coins.json"
+PAPER3_TRADING_COINS_FILE = PAPER_LOG_DIR / "paper3_trading_coins.json"
 REDIS_LIVE_STATE_KEY = os.getenv("REDIS_LIVE_STATE_KEY", "cryptobot:live_state")
 REDIS_CORE_COMMAND_KEY = os.getenv("REDIS_CORE_COMMAND_KEY", "cryptobot:core_command")
 CORE_PID_FILE = Path(__file__).parent / "live_trading_core.pid"
@@ -223,7 +226,7 @@ DEFAULT_SETTINGS = {
     "fee_kill_switch": True,
     "stale_timeout_sec": 60,
     "session_order_limit": 12000,
-    "max_orders_per_hour": 360,
+    "max_orders_per_hour": 60,
     "max_margin_usdt": 12,
     "manual_position_value_enabled": False,
     "manual_position_value_usdt": 0,
@@ -260,9 +263,9 @@ _paper2_trading_coins = load_paper2_trading_coins()
 _paper3_trading_coins = load_paper3_trading_coins()
 _settings = load_settings()
 
-PAPER_SETTINGS_FILE = Path(__file__).parent / "paper_settings.json"
-PAPER2_DATA_FILE = Path(__file__).parent / "paper2_trades.json"
-PAPER3_DATA_FILE = Path(__file__).parent / "paper3_trades.json"
+PAPER_SETTINGS_FILE = PAPER_LOG_DIR / "paper_settings.json"
+PAPER2_DATA_FILE = PAPER_LOG_DIR / "paper2_trades.json"
+PAPER3_DATA_FILE = PAPER_LOG_DIR / "paper3_trades.json"
 DEFAULT_PAPER_SETTINGS = {
     "margin_per_trade": 5.0,
     "leverage": 50,
@@ -594,8 +597,8 @@ MAX_LEVERAGE_CACHE_TTL = 600
 MEXC_TICK_CACHE_TTL = 3600
 BINANCE_TICK_CACHE_TTL = 3600
 REAL_BAN_REFRESH_INTERVAL = 10
-SLOW_ACCOUNT_REFRESH_INTERVAL = float(os.getenv("SLOW_ACCOUNT_REFRESH_INTERVAL", "10.0"))
-SLOW_POSITIONS_REFRESH_INTERVAL = float(os.getenv("SLOW_POSITIONS_REFRESH_INTERVAL", "10.0"))
+SLOW_ACCOUNT_REFRESH_INTERVAL = float(os.getenv("SLOW_ACCOUNT_REFRESH_INTERVAL", "60.0"))
+SLOW_POSITIONS_REFRESH_INTERVAL = float(os.getenv("SLOW_POSITIONS_REFRESH_INTERVAL", "60.0"))
 PRIVATE_REST_FALLBACK_DURING_TRADING = os.getenv(
     "PRIVATE_REST_FALLBACK_DURING_TRADING",
     "false",
@@ -664,6 +667,9 @@ _fee_kill_reason = ""
 _session_order_count = 0
 _real_order_times_hour: deque = deque()
 _real_submit_attempt_times: deque = deque()
+_mexc_order_pause_until = 0.0
+_mexc_entry_pause_until = 0.0
+_exit_retry_after: dict[str, float] = {}
 _entry_signal_armed: dict[str, bool] = {}
 _entry_inflight: set[str] = set()
 
@@ -676,7 +682,7 @@ SYMBOL_MAP["GRAM"] = "GRAM"
 MEXC_NAME = {v: k for k, v in SYMBOL_MAP.items()}
 
 SESSION_ORDER_LIMIT = 12000
-MAX_ORDERS_PER_HOUR = 360
+MAX_ORDERS_PER_HOUR = 60
 MAX_MARGIN_USDT = 12.0
 MIN_MARGIN_USDT = 2.0
 
@@ -775,6 +781,14 @@ def _refresh_entry_signal_arms(coin: str, long_delta: float, short_delta: float,
 
 def _can_submit_entry_attempt(settings: dict) -> tuple[bool, str]:
     now_ts = time.time()
+    pause_until = max(_mexc_order_pause_until, _mexc_entry_pause_until)
+    if now_ts < pause_until:
+        return False, f"MEXC order cooldown {int(pause_until - now_ts)}s"
+    return _within_submit_rate(settings, now_ts)
+
+
+def _within_submit_rate(settings: dict, now_ts: float | None = None) -> tuple[bool, str]:
+    now_ts = time.time() if now_ts is None else now_ts
     while _real_submit_attempt_times and _real_submit_attempt_times[0] < now_ts - 60:
         _real_submit_attempt_times.popleft()
     limit = max(1, int(settings.get(
@@ -787,6 +801,49 @@ def _can_submit_entry_attempt(settings: dict) -> tuple[bool, str]:
 
 def _record_submit_attempt() -> None:
     _real_submit_attempt_times.append(time.time())
+
+
+def _mexc_response_code(resp: dict | None) -> str:
+    return str((resp or {}).get("code", ""))
+
+
+def _handle_mexc_order_response(resp: dict | None, settings: dict | None = None) -> bool:
+    """Pause every automatic order submit after MEXC frequency-limit code 10014."""
+    global _mexc_order_pause_until, _mexc_entry_pause_until
+    if _mexc_response_code(resp) != "10014":
+        return False
+    cfg = settings or _real_effective_settings()
+    cooldown = max(60, int(cfg.get(
+        "mexc_10014_cooldown_sec", MEXC_10014_COOLDOWN_SECONDS
+    )))
+    now_ts = time.time()
+    # Let the exchange recover before any request. New entries stay disabled much
+    # longer, while protective closes may resume after the short recovery window.
+    _mexc_order_pause_until = max(_mexc_order_pause_until, now_ts + 60)
+    _mexc_entry_pause_until = max(_mexc_entry_pause_until, now_ts + cooldown)
+    print(f"[ORDER-GUARD] MEXC 10014: submits paused 60s; new entries paused {cooldown}s")
+    return True
+
+
+def _can_submit_close(coin: str, settings: dict | None = None) -> tuple[bool, str]:
+    now_ts = time.time()
+    if now_ts < _mexc_order_pause_until:
+        return False, f"MEXC order cooldown {int(_mexc_order_pause_until - now_ts)}s"
+    retry_at = _exit_retry_after.get(_canonical(coin).upper(), 0.0)
+    if now_ts < retry_at:
+        return False, f"close retry cooldown {retry_at - now_ts:.1f}s"
+    # Close attempts share the rate window but may resume before the longer
+    # entry-only cooldown ends.
+    return _within_submit_rate(settings or _real_effective_settings(), now_ts)
+
+
+def _record_close_attempt(coin: str, settings: dict | None = None) -> None:
+    _record_submit_attempt()
+    cfg = settings or _real_effective_settings()
+    cooldown = max(1.0, float(cfg.get(
+        "exit_retry_cooldown_sec", EXIT_RETRY_COOLDOWN_SECONDS
+    )))
+    _exit_retry_after[_canonical(coin).upper()] = time.time() + cooldown
 
 
 def _real_effective_settings() -> dict:
@@ -2768,9 +2825,7 @@ async def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[
                           f"| {mexc_timing} | {binance_timing} | margin=${margin:.2f} cross={leverage}x vol={vol}")
                 else:
                     msg = resp.get('msg', resp.get('message', 'невідома помилка'))
-                    if str(resp.get("code", "")) == "10014":
-                        _trading_enabled = False
-                        print("[TRADE] MEXC frequency limit; live trading paused until manual start")
+                    _handle_mexc_order_response(resp, s)
                     print(f"[TRADE] FAIL {label} {coin} | {msg} | код={resp.get('code', '?')} | vol={vol} price={m_price}")
             except Exception as e:
                 print(f"[TRADE] ERROR {coin} | exception: {e}")
@@ -2825,6 +2880,11 @@ def _do_close(coin: str, price: float, binance_price: float, reason: str):
                 intended_exit_bid = exit_book["bid"]
                 intended_exit_ask = exit_book["ask"]
 
+                submit_ok, submit_reason = _can_submit_close(coin)
+                if not submit_ok:
+                    print(f"[ORDER-GUARD] CLOSE SKIP {coin}: {submit_reason}")
+                    return
+                _record_close_attempt(coin)
                 close_resp = close_position(
                     symbol=p["symbol"],
                     side=close_side,
@@ -2887,6 +2947,7 @@ def _do_close(coin: str, price: float, binance_price: float, reason: str):
                     _clear_global_position(coin)
                     _set_post_close_scan_pause(reason)
                 else:
+                    _handle_mexc_order_response(close_resp)
                     msg = close_resp.get('msg', close_resp.get('message', 'невідома помилка'))
                     print(f"[TRADE] CLOSE FAIL {coin} — {reason} | {msg} | код={close_resp.get('code', '?')}")
                 break
@@ -2928,6 +2989,11 @@ async def _do_close_async(coin: str, price: float, binance_price: float, reason:
             exit_ob = await _fresh_orderbook_summary_async(coin, allow_rest=False)
             exit_book = _mexc_book_snapshot(exit_ob)
             exit_binance_bid, exit_binance_ask = _binance_bid_ask(f"{_canonical(coin)}USDT")
+            submit_ok, submit_reason = _can_submit_close(coin)
+            if not submit_ok:
+                print(f"[ORDER-GUARD] CLOSE SKIP {coin}: {submit_reason}")
+                return
+            _record_close_attempt(coin)
             close_resp = await close_position_async(
                 symbol=p["symbol"],
                 side=close_side,
@@ -2983,6 +3049,7 @@ async def _do_close_async(coin: str, price: float, binance_price: float, reason:
                 print(f"[EXIT] CLOSE {side_str} {coin} | {reason} | PnL={pnl:+.2f}$ held={time_held:.0f}s vol={volume}")
                 await asyncio.sleep(pause)
             else:
+                _handle_mexc_order_response(close_resp)
                 msg = close_resp.get("msg", close_resp.get("message", "невідома помилка"))
                 print(f"[TRADE] CLOSE FAIL {coin} — {reason} | {msg} | код={close_resp.get('code', '?')}")
             break
@@ -4047,10 +4114,9 @@ async def update_cache_async_v2():
 
             active_coins = _filtered_market_coins(coins)
             _market_ws_set_symbols(active_coins)
-            tasks = [
-                fetch_mexc_prices_async(active_coins),
-                fetch_binance_prices_dashboard_async(active_coins),
-            ]
+            # The hot loop is WebSocket-only. REST ticker fallback used to run here
+            # every second and amplified exchange traffic during stream gaps.
+            tasks = []
             private_positions = _private_positions_response(max_age=30.0)
             private_asset = _private_asset_response(max_age=30.0)
             quiet_private_rest = _trading_enabled and not PRIVATE_REST_FALLBACK_DURING_TRADING
@@ -4069,8 +4135,9 @@ async def update_cache_async_v2():
             if fetch_positions:
                 tasks.append(get_open_positions_async())
             results = await asyncio.gather(*tasks)
-            mexc_prices, binance_prices = results[0], results[1]
-            idx = 2
+            mexc_prices = _fresh_mexc_ws_prices(active_coins)
+            binance_prices = _fresh_binance_ws_prices(active_coins)
+            idx = 0
             account_raw = private_asset
             if fetch_account:
                 account_raw = results[idx]
@@ -4694,7 +4761,7 @@ async def paper_stop():
 async def paper_reset():
     global _paper_account, _paper_enabled
     _paper_enabled = False
-    csv_path = Path(__file__).parent / "paper_trades.csv"
+    csv_path = PAPER_LOG_DIR / "paper_trades.csv"
     if csv_path.exists():
         csv_path.unlink()
     import os

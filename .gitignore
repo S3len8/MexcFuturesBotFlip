@@ -1,19 +1,13 @@
-# created by virtualenv automatically
-/*.exe
-/*.ps1
-/*.bat
-/Lib/
-/Scripts/
-/Include/
-/pyvenv.cfg
-/CACHEDIR.TAG
-.idea/
-
-# env with secrets
 .env
-# browser cookies (Akamai anti-bot)
-cookies.txt
-
-# python cache
 __pycache__/
-*.pyc
+*.py[cod]
+*.pid
+.idea/
+logs/
+logs_paper_bot/*.log
+paper*_trades.json
+paper*_trades.csv
+paper*_trading_coins.json
+paper_settings.json
+real_trades.csv
+bot_heartbeat.txt

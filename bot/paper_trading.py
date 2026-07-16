@@ -12,7 +12,7 @@ from utils.logging_config import get_logger
 
 logger = get_logger(__name__)
 
-DATA_FILE = str(Path(__file__).parent.parent / "paper_trades.json")
+DATA_FILE = str(Path(__file__).parent.parent / "logs_paper_bot" / "paper_trades.json")
 
 INITIAL_BALANCE = 20.0
 MARGIN_PER_TRADE = 5.0
