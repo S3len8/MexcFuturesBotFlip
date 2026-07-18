@@ -1,4 +1,5 @@
 aiohttp>=3.9
+curl_cffi>=0.7.1
 httpx[http2]>=0.27
 orjson>=3.10
 redis>=5.0

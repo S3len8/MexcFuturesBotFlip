@@ -4,6 +4,7 @@ import threading
 import functools
 import math
 import random
+import statistics
 import os
 import sys
 import signal
@@ -27,12 +28,12 @@ from api.mexc import (get_ticker, get_open_positions, get_account_asset,
                        get_all_tickers,
                        close_position, submit_order, set_leverage,
                        calc_volume, get_max_leverage, get_order_info,
-                       get_historical_positions, get_contract_size,
+                       get_historical_positions, get_contract_size, get_depth,
                        is_auth_configured, MEXC_DEMO, WEB_TOKEN,
                        get_open_positions_async, get_account_asset_async,
                        get_zero_fee_symbols_async, get_orderbook_summary_async,
                        get_all_tickers_async, get_ticker_async,
-                       close_position_async,
+                       close_position_async, cancel_all_orders_async, cancel_orders_async,
                        submit_order_async, set_leverage_async,
                        get_max_leverage_async, get_order_info_async,
                        get_historical_positions_async, get_contract_size_async)
@@ -49,6 +50,7 @@ print = functools.partial(log_print, logger)
 APP_STARTED_AT = time.time()
 BINANCE_API = "https://fapi.binance.com"
 POLL_INTERVAL = 1.0
+FAST_SIGNAL_INTERVAL = 0.02
 ENTRY_THRESHOLDS = {
     "GRAM": 0.0003,
     "ASTER": 0.0003,  # 0.03% — 87.3% winrate, ~200 сделок/день
@@ -59,7 +61,7 @@ DEFAULT_ENTRY_THRESHOLD = 0.001  # 0.1% для остальных монет
 CLOSE_THRESHOLD = 0.0002
 STALE_TIMEOUT = 60
 EXIT_DECAY_FACTOR = 0.20
-MAX_ACTIVE_TRADE_SECONDS = 7.0
+MAX_ACTIVE_TRADE_SECONDS = 4.0
 POST_CLOSE_SCAN_PAUSE_MIN = 15
 POST_CLOSE_SCAN_PAUSE_MAX = 20
 MAX_MEXC_TICK_SPREAD_PCT = 0.09
@@ -71,7 +73,14 @@ PRICE_TICKS = {
 SPREAD_REFRESH_INTERVAL = 10
 ORDERBOOK_DEPTH_FRACTION = 0.65
 ORDERBOOK_PREFLIGHT_MAX_AGE = 0.5
-ORDERBOOK_ENTRY_LEVELS = 2
+ORDERBOOK_ENTRY_LEVELS = 20
+ZSCORE_WINDOW = 240
+ZSCORE_MIN_SAMPLES = 30
+ZSCORE_ENTRY_LEVEL = 2.5
+TOXIC_FLOW_CONFIRM_PACKETS = 2
+TOXIC_FLOW_LEVELS = 2
+TOXIC_FLOW_MIN_DEPTH_USDT = 1000.0
+MAX_SLIPPAGE_SHARE_OF_EDGE = 0.35
 ENTRY_SIGNAL_RESET_RATIO = 0.50
 MAX_SUBMIT_ATTEMPTS_PER_MINUTE = 4
 MEXC_10014_COOLDOWN_SECONDS = 900
@@ -235,6 +244,14 @@ DEFAULT_SETTINGS = {
     "entry_depth_fraction": ORDERBOOK_DEPTH_FRACTION,
     "entry_signal_reset_ratio": ENTRY_SIGNAL_RESET_RATIO,
     "max_submit_attempts_per_minute": MAX_SUBMIT_ATTEMPTS_PER_MINUTE,
+    "zscore_window": ZSCORE_WINDOW,
+    "zscore_min_samples": ZSCORE_MIN_SAMPLES,
+    "zscore_entry_level": ZSCORE_ENTRY_LEVEL,
+    "toxic_flow_confirm_packets": TOXIC_FLOW_CONFIRM_PACKETS,
+    "toxic_flow_levels": TOXIC_FLOW_LEVELS,
+    "toxic_flow_min_depth_usdt": TOXIC_FLOW_MIN_DEPTH_USDT,
+    "max_slippage_share_of_edge": MAX_SLIPPAGE_SHARE_OF_EDGE,
+    "time_stop_sec": MAX_ACTIVE_TRADE_SECONDS,
 }
 PAPER2_REAL_PRESET = {
     "margin_fraction": 0.50,
@@ -559,6 +576,9 @@ _binance_books: dict[str, dict] = {}
 _binance_books_ts: dict[str, float] = {}
 _mexc_ws_depth_ts: dict[str, float] = {}
 _mexc_ws_depths: dict[str, dict] = {}
+_mexc_orderbook_levels: dict[str, dict[str, dict[float, float]]] = {}
+_mexc_depth_versions: dict[str, int] = {}
+_binance_orderbook_levels: dict[str, dict] = {}
 _binance_ws_diag = {
     "last_connected_at": 0.0,
     "last_reconnect_at": 0.0,
@@ -672,6 +692,17 @@ _mexc_entry_pause_until = 0.0
 _exit_retry_after: dict[str, float] = {}
 _entry_signal_armed: dict[str, bool] = {}
 _entry_inflight: set[str] = set()
+_zscore_history: dict[str, deque] = {}
+_signal_states: dict[str, dict] = {}
+_reference_mid: dict[str, float] = {}
+_market_packet_sequence: dict[str, int] = {}
+_market_update_event = threading.Event()
+_live_active_coins: list[str] = []
+_live_pos_set: set[str] = set()
+_live_account_snapshot: dict = {}
+_fast_signal_task: asyncio.Task | None = None
+_fast_trade_task: asyncio.Task | None = None
+_fast_signal_latency_ms = 0.0
 
 ENTRY_THRESHOLDS.update({
     "GRAM": 0.0003,
@@ -729,6 +760,13 @@ def _calc_margin(equity: float) -> float:
 def _coin_stale_timeout(coin: str, settings: dict | None = None) -> int:
     base = int((settings or {}).get("stale_timeout_sec", STALE_TIMEOUT))
     return COIN_STALE_TIMEOUTS.get(_canonical(coin).upper(), base)
+
+
+def _time_stop_seconds(settings: dict | None = None) -> float:
+    configured = float((settings or _real_effective_settings()).get(
+        "time_stop_sec", MAX_ACTIVE_TRADE_SECONDS
+    ))
+    return min(5.0, max(3.0, configured))
 
 
 def _active_hourly_order_count(now: float | None = None) -> int:
@@ -825,13 +863,16 @@ def _handle_mexc_order_response(resp: dict | None, settings: dict | None = None)
     return True
 
 
-def _can_submit_close(coin: str, settings: dict | None = None) -> tuple[bool, str]:
+def _can_submit_close(coin: str, settings: dict | None = None,
+                      protective: bool = False) -> tuple[bool, str]:
     now_ts = time.time()
     if now_ts < _mexc_order_pause_until:
         return False, f"MEXC order cooldown {int(_mexc_order_pause_until - now_ts)}s"
     retry_at = _exit_retry_after.get(_canonical(coin).upper(), 0.0)
     if now_ts < retry_at:
         return False, f"close retry cooldown {retry_at - now_ts:.1f}s"
+    if protective:
+        return True, ""
     # Close attempts share the rate window but may resume before the longer
     # entry-only cooldown ends.
     return _within_submit_rate(settings or _real_effective_settings(), now_ts)
@@ -1265,6 +1306,8 @@ def _clear_mexc_market_cache(symbols: tuple[str, ...]):
         _mexc_ws_tops_ts.pop(sym, None)
         _mexc_ws_depths.pop(sym, None)
         _mexc_ws_depth_ts.pop(sym, None)
+        _mexc_orderbook_levels.pop(sym, None)
+        _mexc_depth_versions.pop(sym, None)
         _spreads.pop(sym, None)
         _spread_updated_at.pop(sym, None)
 
@@ -1273,6 +1316,7 @@ def _clear_binance_market_cache(symbols: tuple[str, ...]):
     for sym in symbols:
         key = f"{_canonical(sym)}USDT"
         _binance_books.pop(key, None)
+        _binance_orderbook_levels.pop(key, None)
         _binance_books_ts.pop(key, None)
         _binance_ws_prices.pop(key, None)
         _binance_ws_prices_ts.pop(key, None)
@@ -1347,7 +1391,10 @@ def _depth_summary_from_levels(symbol: str, asks: list, bids: list) -> dict | No
 
     def _qty(level) -> float:
         if isinstance(level, dict):
-            return float(level.get("vol") or level.get("quantity") or level.get("qty") or level.get("v") or level.get("1"))
+            for key in ("vol", "quantity", "qty", "v", "1"):
+                if key in level:
+                    return float(level[key])
+            return 0.0
         return float(level[1])
 
     try:
@@ -1382,6 +1429,213 @@ def _depth_summary_from_levels(symbol: str, asks: list, bids: list) -> dict | No
         "ask_levels": ask_levels,
         "bid_levels": bid_levels,
     }
+
+
+def _level_price_qty(level) -> tuple[float, float]:
+    if isinstance(level, dict):
+        price = level.get("price", level.get("p", level.get("0", 0)))
+        quantity = 0
+        for key in ("vol", "quantity", "qty", "v", "1"):
+            if key in level:
+                quantity = level[key]
+                break
+        return float(price or 0), float(quantity or 0)
+    return float(level[0]), float(level[1])
+
+
+def _merge_mexc_depth_update(symbol: str, asks: list, bids: list,
+                             version: int | None = None) -> dict | None:
+    sym = symbol.replace("_USDT", "")
+    if version is not None:
+        previous_version = _mexc_depth_versions.get(sym, 0)
+        if previous_version and int(version) <= previous_version:
+            return _mexc_ws_depths.get(sym)
+        _mexc_depth_versions[sym] = int(version)
+    book = _mexc_orderbook_levels.setdefault(sym, {"asks": {}, "bids": {}})
+    for side_name, updates in (("asks", asks), ("bids", bids)):
+        side = book[side_name]
+        for level in updates:
+            try:
+                price, quantity = _level_price_qty(level)
+            except (TypeError, ValueError, IndexError):
+                continue
+            if price <= 0:
+                continue
+            if quantity <= 0:
+                side.pop(price, None)
+            else:
+                side[price] = quantity
+        if len(side) > 200:
+            ordered = sorted(side, reverse=side_name == "bids")[:100]
+            book[side_name] = {price: side[price] for price in ordered}
+    ask_levels = sorted(book["asks"].items())[:ORDERBOOK_ENTRY_LEVELS]
+    bid_levels = sorted(book["bids"].items(), reverse=True)[:ORDERBOOK_ENTRY_LEVELS]
+    return _depth_summary_from_levels(symbol, ask_levels, bid_levels)
+
+
+def _seed_mexc_depth_snapshot(symbol: str, payload: dict) -> dict | None:
+    sym = symbol.replace("_USDT", "")
+    data = payload.get("data", payload) if isinstance(payload, dict) else {}
+    asks = data.get("asks") or []
+    bids = data.get("bids") or []
+    ask_map: dict[float, float] = {}
+    bid_map: dict[float, float] = {}
+    for target, levels in ((ask_map, asks), (bid_map, bids)):
+        for level in levels:
+            try:
+                price, quantity = _level_price_qty(level)
+            except (TypeError, ValueError, IndexError):
+                continue
+            if price > 0 and quantity > 0:
+                target[price] = quantity
+    if not ask_map or not bid_map:
+        return None
+    _mexc_orderbook_levels[sym] = {"asks": ask_map, "bids": bid_map}
+    version = data.get("version")
+    if version is not None:
+        _mexc_depth_versions[sym] = int(version)
+    summary = _depth_summary_from_levels(
+        symbol,
+        sorted(ask_map.items())[:ORDERBOOK_ENTRY_LEVELS],
+        sorted(bid_map.items(), reverse=True)[:ORDERBOOK_ENTRY_LEVELS],
+    )
+    if summary:
+        now_ts = time.time()
+        summary["received_ts"] = now_ts
+        _mexc_ws_depths[sym] = summary
+        _mexc_ws_depth_ts[sym] = now_ts
+        _spreads[sym] = summary
+        _spread_updated_at[sym] = now_ts
+    return summary
+
+
+async def _bootstrap_mexc_depths(symbols: tuple[str, ...]) -> None:
+    async def load(symbol: str) -> None:
+        contract = f"{symbol}_USDT"
+        try:
+            payload = await asyncio.to_thread(get_depth, contract, ORDERBOOK_ENTRY_LEVELS)
+            _seed_mexc_depth_snapshot(contract, payload)
+        except Exception as error:
+            print(f"[WS] MEXC depth bootstrap failed for {contract}: {error}")
+
+    await asyncio.gather(*(load(symbol) for symbol in symbols))
+
+
+def _zscore_metrics(samples: list[float] | deque, value: float,
+                    base_threshold: float, z_level: float) -> dict:
+    values = [float(item) for item in samples]
+    if len(values) < 2:
+        mean = 0.0
+        std = 0.0
+    else:
+        mean = statistics.fmean(values)
+        std = statistics.stdev(values)
+    noise_floor = max(base_threshold * 0.10, 1e-9)
+    effective_std = max(std, noise_floor)
+    dynamic_threshold = max(base_threshold, mean + z_level * effective_std)
+    zscore = (value - mean) / effective_std
+    return {
+        "mean": mean,
+        "std": std,
+        "effective_std": effective_std,
+        "threshold": dynamic_threshold,
+        "zscore": zscore,
+    }
+
+
+def _swept_reference_levels(previous: dict | None, current: dict, side_label: str) -> int:
+    if not previous:
+        return 0
+    if side_label == "LONG":
+        current_bid = float(current.get("bid") or 0)
+        return sum(1 for price, _ in previous.get("ask_levels", []) if float(price) <= current_bid)
+    current_ask = float(current.get("ask") or 0)
+    return sum(1 for price, _ in previous.get("bid_levels", []) if float(price) >= current_ask)
+
+
+def _update_reference_signal_state(coin: str, current_book: dict,
+                                   previous_book: dict | None = None,
+                                   settings: dict | None = None) -> None:
+    cfg = settings or _real_effective_settings()
+    mexc_book = _mexc_ws_depths.get(coin)
+    if not mexc_book:
+        return
+    mexc_bid = float(mexc_book.get("bid") or 0)
+    mexc_ask = float(mexc_book.get("ask") or 0)
+    binance_bid = float(current_book.get("bid") or 0)
+    binance_ask = float(current_book.get("ask") or 0)
+    if min(mexc_bid, mexc_ask, binance_bid, binance_ask) <= 0:
+        return
+
+    canonical = _canonical(coin).upper()
+    base_threshold = float(ENTRY_THRESHOLDS.get(canonical, DEFAULT_ENTRY_THRESHOLD))
+    window = max(30, int(cfg.get("zscore_window", ZSCORE_WINDOW)))
+    min_samples = max(10, int(cfg.get("zscore_min_samples", ZSCORE_MIN_SAMPLES)))
+    z_level = max(1.0, float(cfg.get("zscore_entry_level", ZSCORE_ENTRY_LEVEL)))
+    confirm_packets = max(2, int(cfg.get("toxic_flow_confirm_packets", TOXIC_FLOW_CONFIRM_PACKETS)))
+    required_levels = max(2, int(cfg.get("toxic_flow_levels", TOXIC_FLOW_LEVELS)))
+    min_depth_usdt = max(0.0, float(cfg.get("toxic_flow_min_depth_usdt", TOXIC_FLOW_MIN_DEPTH_USDT)))
+    current_mid = (binance_bid + binance_ask) / 2
+    previous_mid = _reference_mid.get(canonical)
+    move = current_mid - previous_mid if previous_mid else 0.0
+    _reference_mid[canonical] = current_mid
+    packet_seq = _market_packet_sequence.get(canonical, 0) + 1
+    _market_packet_sequence[canonical] = packet_seq
+
+    edges = {
+        "LONG": (binance_bid - mexc_ask) / mexc_ask,
+        "SHORT": (mexc_bid - binance_ask) / binance_ask,
+    }
+    for side_label, edge in edges.items():
+        key = _entry_signal_key(coin, side_label)
+        history = _zscore_history.get(key)
+        if history is None or history.maxlen != window:
+            history = deque(list(history or [])[-window:], maxlen=window)
+            _zscore_history[key] = history
+        metrics = _zscore_metrics(history, edge, base_threshold, z_level)
+        prior_state = _signal_states.get(key, {})
+        levels = current_book.get("ask_levels" if side_label == "LONG" else "bid_levels", [])
+        depth_notional = sum(float(price) * float(qty) for price, qty in levels[:required_levels])
+        depth_ok = len(levels) >= required_levels and depth_notional >= min_depth_usdt
+        swept = _swept_reference_levels(previous_book, current_book, side_label)
+        sweep_seen = bool(prior_state.get("sweep_seen")) or swept >= required_levels
+        move_ok = move > 0 if side_label == "LONG" else move < 0
+        if prior_state.get("confirmations", 0) > 0:
+            move_ok = move >= 0 if side_label == "LONG" else move <= 0
+        threshold_ok = (
+            len(history) >= min_samples
+            and edge >= metrics["threshold"]
+            and metrics["zscore"] >= z_level
+        )
+        if threshold_ok and depth_ok and sweep_seen and move_ok:
+            confirmations = int(prior_state.get("confirmations", 0)) + 1
+        else:
+            confirmations = 0
+            if not threshold_ok:
+                sweep_seen = False
+        _signal_states[key] = {
+            **metrics,
+            "edge": edge,
+            "history_samples": len(history),
+            "confirmations": confirmations,
+            "confirmed": confirmations >= confirm_packets,
+            "depth_notional": depth_notional,
+            "swept_levels": swept,
+            "sweep_seen": sweep_seen,
+            "packet_sequence": packet_seq,
+            "updated_at": time.time(),
+        }
+        history.append(edge)
+    _market_update_event.set()
+
+
+def _confirmed_signal(coin: str, side_label: str, max_age: float = 0.25) -> dict | None:
+    state = _signal_states.get(_entry_signal_key(coin, side_label))
+    if not state or not state.get("confirmed"):
+        return None
+    if time.time() - float(state.get("updated_at") or 0) > max_age:
+        return None
+    return state
 
 
 def _mexc_top_summary(symbol: str, bid: float, ask: float, previous: dict | None = None,
@@ -1420,10 +1674,16 @@ async def _mexc_market_ws_loop():
             async with websockets.connect("wss://contract.mexc.com/edge", ping_interval=None, max_queue=32) as ws:
                 current_symbols = symbols
                 _clear_mexc_market_cache(current_symbols)
+                await _bootstrap_mexc_depths(current_symbols)
                 for sym in current_symbols:
                     await ws.send(json.dumps({
                         "method": "sub.ticker",
                         "param": {"symbol": f"{sym}_USDT"},
+                        "gzip": False,
+                    }))
+                    await ws.send(json.dumps({
+                        "method": "sub.depth",
+                        "param": {"symbol": f"{sym}_USDT", "compress": True},
                         "gzip": False,
                     }))
                 last_ping = time.time()
@@ -1485,7 +1745,12 @@ async def _mexc_market_ws_loop():
                     elif channel == "push.depth":
                         symbol = msg.get("symbol") or data.get("symbol") or ""
                         sym = symbol.replace("_USDT", "")
-                        ob = _depth_summary_from_levels(symbol, data.get("asks") or [], data.get("bids") or [])
+                        ob = _merge_mexc_depth_update(
+                            symbol,
+                            data.get("asks") or [],
+                            data.get("bids") or [],
+                            data.get("version"),
+                        )
                         if sym and ob:
                             existing = _mexc_ws_depths.get(sym, {})
                             existing.update({
@@ -1522,7 +1787,10 @@ async def _binance_market_ws_loop():
         if not symbols:
             await asyncio.sleep(1)
             continue
-        streams = [f"{_canonical(s).lower()}usdt@bookTicker" for s in symbols]
+        streams = []
+        for symbol in symbols:
+            stream_symbol = f"{_canonical(symbol).lower()}usdt"
+            streams.extend((f"{stream_symbol}@bookTicker", f"{stream_symbol}@depth5@100ms"))
         url = "wss://fstream.binance.com/stream?streams=" + "/".join(streams)
         ws = None
         try:
@@ -1567,17 +1835,45 @@ async def _binance_market_ws_loop():
                 symbol = data.get("s")
                 bid = data.get("b")
                 ask = data.get("a")
-                if symbol and bid and ask:
+                is_depth = isinstance(bid, list) and isinstance(ask, list)
+                if symbol and bid and ask and is_depth:
+                    previous_book = _binance_orderbook_levels.get(symbol)
+                    depth_book = _depth_summary_from_levels(symbol, ask, bid)
+                    if not depth_book:
+                        continue
+                    now_ts = time.time()
+                    depth_book.update({
+                        "received_ts": now_ts,
+                        "event_ts": _first_payload_ts(data, "E"),
+                        "transaction_ts": _first_payload_ts(data, "T"),
+                    })
+                    _binance_orderbook_levels[symbol] = depth_book
+                    _binance_books[symbol] = depth_book
+                    _binance_books_ts[symbol] = now_ts
+                    _binance_ws_prices[symbol] = (float(depth_book["bid"]) + float(depth_book["ask"])) / 2
+                    _binance_ws_prices_ts[symbol] = now_ts
+                    coin = next(
+                        (item for item in current_symbols if f"{_canonical(item)}USDT" == symbol),
+                        symbol.removesuffix("USDT"),
+                    )
+                    _update_reference_signal_state(coin, depth_book, previous_book)
+                elif symbol and bid and ask:
                     bid_f = float(bid)
                     ask_f = float(ask)
                     now_ts = time.time()
-                    _binance_books[symbol] = {
+                    previous_book = _binance_orderbook_levels.get(symbol, {})
+                    top_book = {
                         "bid": bid_f,
                         "ask": ask_f,
+                        "bid_qty_1": float(data.get("B") or previous_book.get("bid_qty_1") or 0),
+                        "ask_qty_1": float(data.get("A") or previous_book.get("ask_qty_1") or 0),
+                        "bid_levels": previous_book.get("bid_levels", []),
+                        "ask_levels": previous_book.get("ask_levels", []),
                         "received_ts": now_ts,
                         "event_ts": _first_payload_ts(data, "E"),
                         "transaction_ts": _first_payload_ts(data, "T"),
                     }
+                    _binance_books[symbol] = top_book
                     _binance_books_ts[symbol] = now_ts
                     _binance_ws_prices[symbol] = (bid_f + ask_f) / 2
                     _binance_ws_prices_ts[symbol] = now_ts
@@ -2214,7 +2510,7 @@ def _ceil_for_entry_compare(value: float | int | None) -> float:
     return math.ceil(float(value) * factor) / factor
 
 
-def _orderbook_sized_entry(coin: str, side_label: str, requested_vol: float) -> tuple[bool, float, str, dict | None]:
+def _legacy_orderbook_sized_entry(coin: str, side_label: str, requested_vol: float) -> tuple[bool, float, str, dict | None]:
     ob = _fresh_orderbook_summary(coin)
     if not ob:
         return False, 0.0, "стакан недоступний", None
@@ -2253,8 +2549,8 @@ def _orderbook_allows_entry(coin: str, side_label: str, vol: float) -> tuple[boo
     return ok, reason, ob
 
 
-async def _orderbook_sized_entry_async(coin: str, side_label: str, requested_vol: float,
-                                       allow_rest: bool = True) -> tuple[bool, float, str, dict | None]:
+async def _legacy_orderbook_sized_entry_async(coin: str, side_label: str, requested_vol: float,
+                                              allow_rest: bool = True) -> tuple[bool, float, str, dict | None]:
     ob = await _fresh_orderbook_summary_async(coin, allow_rest=allow_rest)
     if not ob:
         return False, 0.0, "стакан недоступний", None
@@ -2282,6 +2578,163 @@ async def _orderbook_sized_entry_async(coin: str, side_label: str, requested_vol
 async def _orderbook_allows_entry_async(coin: str, side_label: str, vol: float) -> tuple[bool, str, dict | None]:
     ok, _, reason, ob = await _orderbook_sized_entry_async(coin, side_label, vol)
     return ok, reason, ob
+
+
+def _estimate_weighted_fill(levels: list, volume: float, side_label: str) -> dict | None:
+    remaining = float(volume)
+    filled = 0.0
+    notional = 0.0
+    worst_price = 0.0
+    levels_used = 0
+    if remaining <= 0 or not levels:
+        return None
+    for raw_price, raw_qty in levels:
+        price = float(raw_price)
+        quantity = float(raw_qty)
+        if price <= 0 or quantity <= 0:
+            continue
+        take = min(remaining, quantity)
+        filled += take
+        notional += take * price
+        remaining -= take
+        worst_price = price
+        levels_used += 1
+        if remaining <= 1e-12:
+            break
+    if remaining > 1e-9 or filled <= 0:
+        return None
+    average_price = notional / filled
+    best_price = float(levels[0][0])
+    slippage_ratio = (
+        max(0.0, (average_price - best_price) / best_price)
+        if side_label == "LONG"
+        else max(0.0, (best_price - average_price) / best_price)
+    )
+    return {
+        "average_price": average_price,
+        "best_price": best_price,
+        "limit_price": worst_price,
+        "slippage_ratio": slippage_ratio,
+        "levels_used": levels_used,
+        "notional": notional,
+    }
+
+
+def _sized_entry_from_book(coin: str, side_label: str, requested_vol: float,
+                           ob: dict, contract: dict,
+                           expected_edge_ratio: float | None = None) -> tuple[bool, float, str, dict]:
+    levels_key = "ask_levels" if side_label == "LONG" else "bid_levels"
+    levels = list(ob.get(levels_key) or [])
+    required_levels = max(2, int(_settings.get("toxic_flow_levels", TOXIC_FLOW_LEVELS)))
+    if len(levels) < required_levels:
+        return False, 0.0, f"need at least {required_levels} orderbook levels", ob
+    total_available = sum(max(0.0, float(qty)) for _, qty in levels)
+    depth_fraction = float(_settings.get("entry_depth_fraction", ORDERBOOK_DEPTH_FRACTION))
+    safe_capacity = total_available * min(0.90, max(0.10, depth_fraction))
+    min_vol = float(contract.get("minVol", 1))
+    vol_scale = int(contract.get("volScale", 0))
+    factor = 10 ** max(0, vol_scale)
+    adjusted_vol = math.floor(min(requested_vol, safe_capacity) * factor + 1e-12) / factor
+    if adjusted_vol < min_vol:
+        return False, 0.0, f"safe depth {safe_capacity:.4f} < minimum {min_vol}", ob
+    fill = _estimate_weighted_fill(levels, adjusted_vol, side_label)
+    if not fill:
+        return False, 0.0, "insufficient depth for a complete fill", ob
+    max_share = min(0.95, max(0.05, float(_settings.get(
+        "max_slippage_share_of_edge", MAX_SLIPPAGE_SHARE_OF_EDGE
+    ))))
+    if expected_edge_ratio and expected_edge_ratio > 0:
+        allowed_slippage = expected_edge_ratio * max_share
+        if fill["slippage_ratio"] >= allowed_slippage:
+            return (
+                False,
+                0.0,
+                f"slippage {fill['slippage_ratio'] * 100:.4f}% consumes "
+                f"{fill['slippage_ratio'] / expected_edge_ratio * 100:.1f}% of the edge",
+                {**ob, "preflight": fill},
+            )
+    checked_book = {**ob, "preflight": fill}
+    reason = (
+        f"VWAP={fill['average_price']:.8f}, slippage={fill['slippage_ratio'] * 100:.4f}%, "
+        f"levels={fill['levels_used']}"
+    )
+    if adjusted_vol != requested_vol:
+        reason = f"vol {requested_vol} -> {adjusted_vol}; {reason}"
+    return True, adjusted_vol, reason, checked_book
+
+
+# v3 entry preflight overrides the legacy best-level-only implementation above.
+def _orderbook_sized_entry(coin: str, side_label: str, requested_vol: float,
+                           expected_edge_ratio: float | None = None) -> tuple[bool, float, str, dict | None]:
+    ob = _fresh_orderbook_summary(coin)
+    if not ob:
+        return False, 0.0, "orderbook unavailable", None
+    contract = get_contract_size(f"{coin}_USDT")
+    return _sized_entry_from_book(coin, side_label, requested_vol, ob, contract, expected_edge_ratio)
+
+
+async def _orderbook_sized_entry_async(coin: str, side_label: str, requested_vol: float,
+                                       allow_rest: bool = True,
+                                       expected_edge_ratio: float | None = None) -> tuple[bool, float, str, dict | None]:
+    ob = await _fresh_orderbook_summary_async(coin, allow_rest=allow_rest)
+    if not ob:
+        return False, 0.0, "orderbook unavailable", None
+    contract = await get_contract_size_async(f"{coin}_USDT")
+    return _sized_entry_from_book(coin, side_label, requested_vol, ob, contract, expected_edge_ratio)
+
+
+def _take_profit_limit_price(reference_price: float, entry_price: float,
+                             tick_size: float, side_label: str) -> float:
+    tick = max(float(tick_size), 1e-12)
+    if side_label == "LONG":
+        target = max(float(reference_price), float(entry_price) + tick)
+        return math.floor(target / tick + 1e-9) * tick
+    target = min(float(reference_price), float(entry_price) - tick)
+    return math.ceil(target / tick - 1e-9) * tick
+
+
+async def _place_take_profit_async(symbol: str, side_label: str, volume: float,
+                                   entry_price: float, reference_price: float) -> dict:
+    tick = await _mexc_tick_size_async(symbol)
+    tp_price = _take_profit_limit_price(reference_price, entry_price, tick, side_label)
+    close_side = 4 if side_label == "LONG" else 2
+    _record_submit_attempt()
+    response = await close_position_async(
+        symbol=symbol,
+        side=close_side,
+        vol=volume,
+        price=tp_price,
+        order_type=1,
+        open_type=2,
+    )
+    if response.get("success"):
+        _record_real_order()
+    else:
+        _handle_mexc_order_response(response)
+    return {
+        "success": bool(response.get("success")),
+        "price": tp_price,
+        "order_id": _order_id_from_response(response),
+        "response": response,
+    }
+
+
+async def _flatten_unprotected_entry_async(symbol: str, side_label: str, volume: float) -> dict:
+    close_side = 4 if side_label == "LONG" else 2
+    _record_submit_attempt()
+    response = await close_position_async(
+        symbol=symbol,
+        side=close_side,
+        vol=volume,
+        price=0,
+        order_type=5,
+        open_type=2,
+    )
+    if response.get("success"):
+        _record_real_order()
+    else:
+        _handle_mexc_order_response(response)
+    return response
 
 
 def _wait_for_open_position(symbol: str, position_type: int, timeout_sec: float = 3.0) -> dict | None:
@@ -2335,6 +2788,13 @@ def _sync_pending_real_opens(raw_positions: dict | None, pos_set: set[str]):
                 "entry_mexc_ask": pending.get("entry_mexc_ask"),
                 "entry_mexc_bid_qty": pending.get("entry_mexc_bid_qty"),
                 "entry_mexc_ask_qty": pending.get("entry_mexc_ask_qty"),
+                "zscore": pending.get("zscore"),
+                "dynamic_threshold": pending.get("dynamic_threshold"),
+                "toxic_confirmations": pending.get("toxic_confirmations"),
+                "tp_price": pending.get("tp_price"),
+                "tp_order_id": pending.get("tp_order_id"),
+                "tp_placed_at": pending.get("tp_placed_at"),
+                "position_confirmed_at": time.time(),
             }
             _position_open_time[coin] = pending["opened_at"]
             pos_set.add(coin)
@@ -2344,6 +2804,21 @@ def _sync_pending_real_opens(raw_positions: dict | None, pos_set: set[str]):
         else:
             print(f"[ENTER] DROPPED {pending['side']} {pending['coin']}: позицію не підтверджено після market order")
     _pending_real_opens[:] = remaining
+
+
+def _reconcile_take_profit_fills(pos_set: set[str]) -> None:
+    if not _private_ws_healthy():
+        return
+    for coin, entry in list(_position_entry.items()):
+        if coin in pos_set or not entry.get("tp_order_id") or not entry.get("position_confirmed_at"):
+            continue
+        if time.time() - float(entry.get("position_confirmed_at") or 0) < 0.25:
+            continue
+        print(f"[TP] FILLED {entry.get('side')} {coin} at limit {entry.get('tp_price')}")
+        _position_entry.pop(coin, None)
+        _position_open_time.pop(coin, None)
+        _live_pos_set.discard(coin)
+        _pending_real_opens[:] = [item for item in _pending_real_opens if item.get("coin") != coin]
 
 
 def _history_positions_list(resp: dict) -> list[dict]:
@@ -2610,7 +3085,7 @@ async def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[
                 (binance_book or {}).get("event_ts") or (binance_book or {}).get("transaction_ts"),
             )
 
-            if ot and age >= MAX_ACTIVE_TRADE_SECONDS:
+            if ot and age >= _time_stop_seconds(s):
                 reason = f"emergency-timeout {age:.2f}s"
                 print(f"[EXIT] {coin}: {reason} -> forced market exit | {mexc_timing} | {binance_timing}")
                 await _do_close_async(coin, executable_exit, exit_binance_ref, reason)
@@ -2670,18 +3145,30 @@ async def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[
                 (binance_book or {}).get("received_ts") or _binance_books_ts.get(binance_symbol),
                 (binance_book or {}).get("event_ts") or (binance_book or {}).get("transaction_ts"),
             )
-            min_spread_entry = await _min_spread_entry_async(coin)
             raw_long_delta = _raw_entry_delta("LONG", mexc_bid, mexc_ask, binance_bid, binance_ask)
             raw_short_delta = _raw_entry_delta("SHORT", mexc_bid, mexc_ask, binance_bid, binance_ask)
+            long_signal = _confirmed_signal(coin, "LONG")
+            short_signal = _confirmed_signal(coin, "SHORT")
+            signal_candidates = [
+                ("LONG", long_signal),
+                ("SHORT", short_signal),
+            ]
+            signal_candidates = [(side, state) for side, state in signal_candidates if state]
+            if not signal_candidates:
+                continue
+            side_label, signal_state = max(
+                signal_candidates,
+                key=lambda item: float(item[1].get("zscore") or 0),
+            )
+            threshold = float(signal_state["threshold"])
+            executable_entry = mexc_ask if side_label == "LONG" else mexc_bid
+            threshold_base_price = mexc_ask if side_label == "LONG" else binance_ask
+            min_spread_entry = threshold * threshold_base_price
             _refresh_entry_signal_arms(coin, raw_long_delta, raw_short_delta, min_spread_entry, s)
-            if raw_long_delta >= min_spread_entry:
-                side_label = "LONG"
-                executable_entry = mexc_ask
+            if side_label == "LONG" and raw_long_delta >= min_spread_entry:
                 binance_entry_ref = binance_bid
                 initial_spread = raw_long_delta
-            elif raw_short_delta >= min_spread_entry:
-                side_label = "SHORT"
-                executable_entry = mexc_bid
+            elif side_label == "SHORT" and raw_short_delta >= min_spread_entry:
                 binance_entry_ref = binance_ask
                 initial_spread = raw_short_delta
             else:
@@ -2692,7 +3179,7 @@ async def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[
             if entry_signal_key in _entry_inflight:
                 continue
             target_exit_spread = initial_spread * EXIT_DECAY_FACTOR
-            effective_deviation = initial_spread / executable_entry if executable_entry else 0.0
+            effective_deviation = float(signal_state.get("edge") or 0.0)
             effective_edge_pct = effective_deviation * 100
 
             ban = _real_auto_bans.get(_real_pair_key(coin, side_label))
@@ -2750,13 +3237,22 @@ async def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[
             else:
                 position_value = min(margin * leverage, risk_position_value_cap)
             vol = calc_volume(sym, position_value, executable_entry)
-            ok_book, sized_vol, book_reason, ob = await _orderbook_sized_entry_async(coin, side_label, vol, allow_rest=False)
+            ok_book, sized_vol, book_reason, ob = await _orderbook_sized_entry_async(
+                coin,
+                side_label,
+                vol,
+                allow_rest=False,
+                expected_edge_ratio=effective_deviation,
+            )
             if not ok_book:
                 print(f"[TRADE] SKIP {coin}: {book_reason}")
                 continue
             if sized_vol != vol:
                 print(f"[TRADE] SIZE {coin}: {book_reason}")
                 vol = sized_vol
+            preflight = (ob or {}).get("preflight", {})
+            if preflight.get("limit_price"):
+                executable_entry = float(preflight["limit_price"])
             contract = await get_contract_size_async(sym)
             order_value = vol * float(contract.get("contractSize", 1)) * executable_entry
             if order_value < 5.0:
@@ -2783,6 +3279,18 @@ async def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[
                 )
                 if resp.get("success"):
                     _record_real_order()
+                    tp = await _place_take_profit_async(
+                        sym,
+                        label,
+                        vol,
+                        executable_entry,
+                        binance_entry_ref,
+                    )
+                    if not tp.get("success"):
+                        print(f"[SAFETY] TP placement failed for {coin}; flattening the unprotected entry")
+                        await _flatten_unprotected_entry_async(sym, label, vol)
+                        continue
+                    opened_at = time.time()
                     optimistic_position = {
                         "symbol": sym,
                         "positionType": position_type,
@@ -2792,14 +3300,14 @@ async def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[
                         "holdAvgPrice": executable_entry,
                         "openAvgPrice": executable_entry,
                         "leverage": leverage,
-                        "createTime": int(time.time() * 1000),
-                        "_updated_at": time.time(),
+                        "createTime": int(opened_at * 1000),
+                        "_updated_at": opened_at,
                         "_source": "optimistic_submit",
                     }
                     OPEN_POSITIONS[_canonical(coin).upper()] = optimistic_position
                     _mexc_private_positions[_canonical(coin).upper()] = optimistic_position
-                    _mexc_private_positions_ts[_canonical(coin).upper()] = time.time()
-                    _pending_real_opens.append({
+                    _mexc_private_positions_ts[_canonical(coin).upper()] = opened_at
+                    position_entry = {
                         "coin": coin,
                         "symbol": sym,
                         "position_type": position_type,
@@ -2808,8 +3316,8 @@ async def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[
                         "entry_binance": binance_entry_ref,
                         "entry_binance_bid": binance_bid,
                         "entry_binance_ask": binance_ask,
-                        "opened_at": time.time(),
-                        "queued_at": time.time(),
+                        "opened_at": opened_at,
+                        "queued_at": opened_at,
                         "leverage": leverage,
                         "vol": vol,
                         "entry_mexc_bid": entry_book["bid"],
@@ -2818,8 +3326,19 @@ async def run_trading(mexc: dict, binance: dict, coins: list[str], pos_set: set[
                         "entry_mexc_ask_qty": entry_book["ask_qty"],
                         "initial_spread": initial_spread,
                         "target_exit_spread": target_exit_spread,
-                    })
+                        "zscore": signal_state.get("zscore"),
+                        "dynamic_threshold": signal_state.get("threshold"),
+                        "toxic_confirmations": signal_state.get("confirmations"),
+                        "tp_price": tp["price"],
+                        "tp_order_id": tp.get("order_id"),
+                        "tp_placed_at": time.time(),
+                    }
+                    _position_entry[coin] = dict(position_entry)
+                    _position_open_time[coin] = opened_at
+                    _pending_real_opens.append(position_entry)
                     _daily_trades += 1
+                    pos_set.add(coin)
+                    _live_pos_set.add(coin)
                     pending_open_coins.add(coin)
                     print(f"[ENTER] SENT {label} {coin} | raw_spread={initial_spread:.8f} min={min_spread_entry:.8f} target_exit={target_exit_spread:.8f} | edge={effective_edge_pct:.4f}% | score={score:.2f} | MEXC bid/ask={mexc_bid}/{mexc_ask} BINANCE bid/ask={binance_bid}/{binance_ask} "
                           f"| {mexc_timing} | {binance_timing} | margin=${margin:.2f} cross={leverage}x vol={vol}")
@@ -2989,17 +3508,34 @@ async def _do_close_async(coin: str, price: float, binance_price: float, reason:
             exit_ob = await _fresh_orderbook_summary_async(coin, allow_rest=False)
             exit_book = _mexc_book_snapshot(exit_ob)
             exit_binance_bid, exit_binance_ask = _binance_bid_ask(f"{_canonical(coin)}USDT")
-            submit_ok, submit_reason = _can_submit_close(coin)
+            protective = str(reason).startswith(("emergency-timeout", "tp-protection"))
+            submit_ok, submit_reason = _can_submit_close(coin, protective=protective)
             if not submit_ok:
                 print(f"[ORDER-GUARD] CLOSE SKIP {coin}: {submit_reason}")
                 return
+            entry_state = _position_entry.get(coin, {})
+            if entry_state.get("tp_order_id") or entry_state.get("tp_price"):
+                try:
+                    if entry_state.get("tp_order_id"):
+                        cancel_response = await cancel_orders_async([entry_state["tp_order_id"]])
+                        cancel_items = cancel_response.get("data") if isinstance(cancel_response, dict) else None
+                        cancel_failed = not cancel_response.get("success") or (
+                            isinstance(cancel_items, list)
+                            and any(int(item.get("errorCode") or 0) != 0 for item in cancel_items)
+                        )
+                        if cancel_failed:
+                            await cancel_all_orders_async(p["symbol"])
+                    else:
+                        await cancel_all_orders_async(p["symbol"])
+                except Exception as cancel_error:
+                    print(f"[SAFETY] TP cancel failed for {coin}: {cancel_error}")
             _record_close_attempt(coin)
             close_resp = await close_position_async(
                 symbol=p["symbol"],
                 side=close_side,
                 vol=volume,
                 price=0,
-                position_id=p["positionId"],
+                position_id=p.get("positionId"),
                 order_type=5,
                 open_type=2,
             )
@@ -3143,7 +3679,7 @@ def _fast_position_guard():
                 if not opened_at or side not in ("LONG", "SHORT"):
                     continue
                 age = time.time() - opened_at
-                if age < MAX_ACTIVE_TRADE_SECONDS:
+                if age < _time_stop_seconds():
                     continue
                 ob = _fresh_orderbook_summary(coin, allow_rest=False)
                 binance_bid, binance_ask = _binance_bid_ask(f"{_canonical(coin)}USDT")
@@ -3177,14 +3713,16 @@ async def _fast_position_guard_async():
                 if not opened_at or side not in ("LONG", "SHORT"):
                     continue
                 age = time.time() - opened_at
-                if age < MAX_ACTIVE_TRADE_SECONDS:
+                if age < _time_stop_seconds():
                     continue
                 ob = await _fresh_orderbook_summary_async(coin, allow_rest=False)
                 binance_bid, binance_ask = _binance_bid_ask(f"{_canonical(coin)}USDT")
-                if not ob or not binance_bid or not binance_ask:
-                    continue
-                executable_exit = float(ob["bid"]) if side == "LONG" else float(ob["ask"])
-                b_price = binance_bid if side == "LONG" else binance_ask
+                executable_exit = float(entry_info.get("entry_price") or 0)
+                if ob:
+                    executable_exit = float(ob["bid"]) if side == "LONG" else float(ob["ask"])
+                b_price = (binance_bid if side == "LONG" else binance_ask) or float(
+                    entry_info.get("entry_binance") or 0
+                )
                 reason = f"emergency-timeout {age:.2f}s"
                 print(f"[FAST] CLOSE {coin}: {reason} executable={executable_exit}")
                 await _do_close_async(coin, executable_exit, b_price, reason)
@@ -4092,8 +4630,44 @@ async def update_cache_async():
             time.sleep(POLL_INTERVAL)
 
 
+async def _fast_signal_loop():
+    global _fast_signal_latency_ms, _fast_trade_task
+    while True:
+        try:
+            if not _trading_enabled or not _market_update_event.is_set():
+                await asyncio.sleep(FAST_SIGNAL_INTERVAL)
+                continue
+            _market_update_event.clear()
+            coins = list(_live_active_coins)
+            account = dict(_live_account_snapshot)
+            pos_set = set(_live_pos_set)
+            latest_packet_at = max(
+                (float(state.get("updated_at") or 0) for state in _signal_states.values()),
+                default=time.time(),
+            )
+            _fast_signal_latency_ms = max(0.0, (time.time() - latest_packet_at) * 1000)
+            if _fast_trade_task and not _fast_trade_task.done():
+                _market_update_event.set()
+                await asyncio.sleep(FAST_SIGNAL_INTERVAL)
+                continue
+            if _fast_trade_task and _fast_trade_task.done() and not _fast_trade_task.cancelled():
+                trade_error = _fast_trade_task.exception()
+                if trade_error:
+                    print(f"[FAST-TRADE] {trade_error}")
+            if coins and account.get("equity", 0) > 0:
+                mexc_prices = _fresh_mexc_ws_prices(coins)
+                binance_prices = _fresh_binance_ws_prices(coins)
+                _fast_trade_task = asyncio.create_task(
+                    run_trading(mexc_prices, binance_prices, coins, pos_set, account),
+                    name="fast-trade-evaluation",
+                )
+        except Exception as error:
+            print(f"[FAST-SIGNAL] {error}")
+            await asyncio.sleep(FAST_SIGNAL_INTERVAL)
+
+
 async def update_cache_async_v2():
-    global _cache
+    global _cache, _live_active_coins, _live_pos_set, _live_account_snapshot
     coins: list[str] = []
     coins_loaded = False
     last_coin_refresh = 0.0
@@ -4210,6 +4784,10 @@ async def update_cache_async_v2():
                         "volume": float(p.get("holdVol", 0)),
                     })
             _sync_pending_real_opens(raw_positions, pos_set)
+            _reconcile_take_profit_fills(pos_set)
+            _live_active_coins = list(active_coins)
+            _live_pos_set = set(pos_set)
+            _live_account_snapshot = dict(account)
 
             now_ts = time.time()
             coins_data = []
@@ -4283,9 +4861,8 @@ async def update_cache_async_v2():
                     print("[CORE] waiting for initial MEXC balance bootstrap")
                     update_cache_async_v2._balance_bootstrap_wait_logged = True
             elif _trading_enabled:
-                live_mexc_prices = _fresh_mexc_ws_prices(active_coins)
-                live_binance_prices = _fresh_binance_ws_prices(active_coins)
-                await run_trading(live_mexc_prices, live_binance_prices, active_coins, pos_set, account)
+                # Real entry decisions run in the event-driven 20 ms signal loop.
+                pass
             if _paper_enabled:
                 await asyncio.to_thread(paper_run_trading, mexc_prices, binance_prices, active_coins)
             if _paper2_enabled:
@@ -4315,6 +4892,7 @@ async def update_cache_async_v2():
                     "mexc_tick_cache_count": len(_mexc_tick_cache),
                     "account_cache_age": round(time.time() - account_cache_ts, 3) if account_cache_ts else None,
                     "positions_cache_age": round(time.time() - positions_cache_ts, 3) if positions_cache_ts else None,
+                    "fast_signal_latency_ms": round(_fast_signal_latency_ms, 3),
                 },
                 "trading_coins": _trading_coins,
                 "paper2_trading_coins": _paper2_trading_coins,
@@ -4443,7 +5021,7 @@ def _stop_core_process() -> dict:
 
 
 async def start_updater():
-    global _updater_thread, _fast_guard_thread
+    global _updater_thread, _fast_guard_thread, _fast_signal_task
     if os.getenv("DASHBOARD_START_CORE", "false").lower() != "true":
         print("[DASHBOARD] dashboard-only mode — start live_trading_core.py in a separate process")
         return
@@ -4461,16 +5039,18 @@ async def start_updater():
         _updater_thread = asyncio.create_task(update_cache_async_v2(), name="cache-updater")
     if not (_fast_guard_thread and not _fast_guard_thread.done()):
         _fast_guard_thread = asyncio.create_task(_fast_position_guard_async(), name="fast-position-guard")
+    if not (_fast_signal_task and not _fast_signal_task.done()):
+        _fast_signal_task = asyncio.create_task(_fast_signal_loop(), name="fast-signal-loop")
 
 
 @asynccontextmanager
 async def lifespan(app_: FastAPI):
-    global _updater_thread, _fast_guard_thread
+    global _updater_thread, _fast_guard_thread, _fast_signal_task
     await start_updater()
     try:
         yield
     finally:
-        tasks = [t for t in (_updater_thread, _fast_guard_thread) if t and not t.done()]
+        tasks = [t for t in (_updater_thread, _fast_guard_thread, _fast_signal_task, _fast_trade_task) if t and not t.done()]
         for task in tasks:
             task.cancel()
         if tasks:
@@ -4935,7 +5515,7 @@ async def _run_core_process():
         while True:
             await asyncio.sleep(3600)
     finally:
-        tasks = [t for t in (_updater_thread, _fast_guard_thread, command_task) if t and not t.done()]
+        tasks = [t for t in (_updater_thread, _fast_guard_thread, _fast_signal_task, _fast_trade_task, command_task) if t and not t.done()]
         for task in tasks:
             task.cancel()
         if tasks:

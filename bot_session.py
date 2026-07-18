@@ -16,6 +16,7 @@ class BotSession:
         if session is None or session.closed:
             timeout = aiohttp.ClientTimeout(total=10)
             connector = aiohttp.TCPConnector(
+                resolver=aiohttp.ThreadedResolver(),
                 ttl_dns_cache=300,
                 limit=200,
                 enable_cleanup_closed=True,

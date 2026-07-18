@@ -15,5 +15,13 @@
   "entry_signal_reset_ratio": 0.5,
   "max_submit_attempts_per_minute": 4,
   "exit_retry_cooldown_sec": 5,
-  "mexc_10014_cooldown_sec": 900
+  "mexc_10014_cooldown_sec": 900,
+  "zscore_window": 240,
+  "zscore_min_samples": 30,
+  "zscore_entry_level": 2.5,
+  "toxic_flow_confirm_packets": 2,
+  "toxic_flow_levels": 2,
+  "toxic_flow_min_depth_usdt": 1000,
+  "max_slippage_share_of_edge": 0.35,
+  "time_stop_sec": 4
 }

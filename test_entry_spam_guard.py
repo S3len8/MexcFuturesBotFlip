@@ -1,5 +1,5 @@
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import live_trading_core as core
 
@@ -12,8 +12,13 @@ class EntrySpamGuardTests(unittest.TestCase):
         core._exit_retry_after.clear()
         core._mexc_order_pause_until = 0.0
         core._mexc_entry_pause_until = 0.0
+        core._zscore_history.clear()
+        core._signal_states.clear()
+        core._reference_mid.clear()
+        core._market_packet_sequence.clear()
+        core._mexc_ws_depths.clear()
 
-    def test_depth_sizing_uses_65_percent_of_best_level(self):
+    def test_depth_sizing_uses_65_percent_of_visible_levels(self):
         book = core._depth_summary_from_levels(
             "GRAM_USDT",
             asks=[[1.001, 100], [1.002, 500]],
@@ -23,9 +28,10 @@ class EntrySpamGuardTests(unittest.TestCase):
             patch.object(core, "_fresh_orderbook_summary", return_value=book),
             patch.object(core, "get_contract_size", return_value={"minVol": 1, "volScale": 0}),
         ):
-            ok, volume, _, _ = core._orderbook_sized_entry("GRAM", "LONG", 90)
+            ok, volume, _, book = core._orderbook_sized_entry("GRAM", "LONG", 500)
         self.assertTrue(ok)
-        self.assertEqual(volume, 65)
+        self.assertEqual(volume, 390)
+        self.assertEqual(book["preflight"]["levels_used"], 2)
 
     def test_depth_sizing_skips_below_exchange_minimum(self):
         book = core._depth_summary_from_levels(
@@ -75,6 +81,103 @@ class EntrySpamGuardTests(unittest.TestCase):
         core._mexc_order_pause_until = 0.0
         allowed, _ = core._can_submit_close("GRAM", {"max_submit_attempts_per_minute": 4})
         self.assertTrue(allowed)
+
+    def test_dynamic_zscore_threshold_expands_with_volatility(self):
+        quiet = core._zscore_metrics([0.0] * 30, 0.002, 0.001, 2.5)
+        volatile = core._zscore_metrics([-0.002, 0.002] * 15, 0.004, 0.001, 2.5)
+        self.assertEqual(quiet["threshold"], 0.001)
+        self.assertGreater(volatile["threshold"], quiet["threshold"])
+
+    def test_toxic_flow_requires_two_packets_after_multi_level_sweep(self):
+        core._mexc_ws_depths["GRAM"] = {
+            "bid": 98.9,
+            "ask": 99.0,
+            "bid_levels": [(98.9, 100)],
+            "ask_levels": [(99.0, 100)],
+        }
+        key = core._entry_signal_key("GRAM", "LONG")
+        core._zscore_history[key] = core.deque([0.0] * 30, maxlen=240)
+        core._zscore_history[core._entry_signal_key("GRAM", "SHORT")] = core.deque([0.0] * 30, maxlen=240)
+        core._reference_mid["GRAM"] = 100.0
+        previous = {
+            "bid": 99.9,
+            "ask": 100.0,
+            "bid_levels": [(99.9, 20), (99.8, 20)],
+            "ask_levels": [(100.0, 20), (100.1, 20)],
+        }
+        first = {
+            "bid": 100.2,
+            "ask": 100.3,
+            "bid_levels": [(100.2, 20), (100.1, 20)],
+            "ask_levels": [(100.3, 20), (100.4, 20)],
+        }
+        cfg = {
+            "zscore_min_samples": 10,
+            "zscore_entry_level": 2.0,
+            "toxic_flow_confirm_packets": 2,
+            "toxic_flow_levels": 2,
+            "toxic_flow_min_depth_usdt": 1000,
+        }
+        core._update_reference_signal_state("GRAM", first, previous, cfg)
+        self.assertEqual(core._signal_states[key]["confirmations"], 1)
+        self.assertFalse(core._signal_states[key]["confirmed"])
+        second = {
+            **first,
+            "bid": 100.21,
+            "ask": 100.31,
+            "bid_levels": [(100.21, 20), (100.11, 20)],
+            "ask_levels": [(100.31, 20), (100.41, 20)],
+        }
+        core._update_reference_signal_state("GRAM", second, first, cfg)
+        self.assertTrue(core._signal_states[key]["confirmed"])
+
+    def test_slippage_rejects_when_it_consumes_the_edge(self):
+        book = {
+            "ask_levels": [(100.0, 5), (101.0, 5)],
+            "bid_levels": [(99.9, 5), (99.8, 5)],
+        }
+        contract = {"minVol": 1, "volScale": 0}
+        ok, _, _, checked = core._sized_entry_from_book(
+            "GRAM", "LONG", 8, book, contract, expected_edge_ratio=0.02
+        )
+        self.assertTrue(ok)
+        self.assertAlmostEqual(checked["preflight"]["average_price"], 100.1666666667)
+        rejected, _, reason, _ = core._sized_entry_from_book(
+            "GRAM", "LONG", 8, book, contract, expected_edge_ratio=0.004
+        )
+        self.assertFalse(rejected)
+        self.assertIn("consumes", reason)
+
+    def test_time_stop_is_clamped_to_requirement(self):
+        self.assertEqual(core._time_stop_seconds({"time_stop_sec": 2}), 3.0)
+        self.assertEqual(core._time_stop_seconds({"time_stop_sec": 4}), 4.0)
+        self.assertEqual(core._time_stop_seconds({"time_stop_sec": 8}), 5.0)
+
+    def test_take_profit_price_uses_reference_and_tick(self):
+        self.assertAlmostEqual(core._take_profit_limit_price(101.04, 100, 0.1, "LONG"), 101.0)
+        self.assertAlmostEqual(core._take_profit_limit_price(98.96, 100, 0.1, "SHORT"), 99.0)
+
+
+class ExecutionRequirementTests(unittest.IsolatedAsyncioTestCase):
+    async def test_take_profit_is_submitted_as_immediate_limit_close(self):
+        response = {"success": True, "data": 12345}
+        with (
+            patch.object(core, "_mexc_tick_size_async", AsyncMock(return_value=0.1)),
+            patch.object(core, "close_position_async", AsyncMock(return_value=response)) as submit,
+            patch.object(core, "_record_submit_attempt"),
+            patch.object(core, "_record_real_order"),
+        ):
+            result = await core._place_take_profit_async("GRAM_USDT", "LONG", 10, 100, 101.04)
+        self.assertTrue(result["success"])
+        self.assertEqual(result["order_id"], 12345)
+        submit.assert_awaited_once_with(
+            symbol="GRAM_USDT",
+            side=4,
+            vol=10,
+            price=101.0,
+            order_type=1,
+            open_type=2,
+        )
 
 
 if __name__ == "__main__":

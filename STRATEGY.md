@@ -2,8 +2,11 @@
 
 ## Data flow
 
-- Binance Futures and MEXC Futures market data arrive through WebSocket streams.
+- Binance Futures book-ticker and five-level depth, plus MEXC Futures ticker and
+  incremental depth, arrive through WebSocket streams.
 - Entry decisions use executable bid/ask prices, not last prices.
+- The live signal dispatcher reacts within a 20 ms polling budget; network order
+  latency is measured separately from signal dispatch latency.
 - MEXC private WebSocket updates orders, fills, positions, and account balance.
 - Private REST is reserved for bootstrap and recovery; the dashboard reads the local/Redis state.
 - Market data must be fresh before it can trigger an entry.
@@ -13,11 +16,22 @@
 
 - LONG edge: `Binance bid - MEXC ask`.
 - SHORT edge: `MEXC bid - Binance ask`.
-- The configured symbol threshold, spread checks, risk limits, and order budget must pass.
+- A rolling per-symbol distribution calculates mean, standard deviation, dynamic
+  threshold, and Z-Score from executable cross-exchange edges.
+- The dynamic threshold expands with volatility. A signal must exceed the configured
+  Z-Score and survive two consecutive Binance depth packets.
+- Toxic-flow confirmation requires a sweep through at least two reference-book levels
+  and sufficient real visible depth before an entry is eligible.
+- The configured spread checks, risk limits, and order budget must pass.
 - Target notional is derived from account equity and capped by configured margin risk.
-- Final contracts are capped at 65% of the fresh MEXC best-level executable depth and rounded down.
+- Final contracts are capped at 65% of fresh visible MEXC depth and rounded down.
+- The preflight simulates a multi-level VWAP. The signal is rejected when estimated
+  slippage consumes too much of the expected edge.
 - Orders below the MEXC minimum value of 5 USDT are skipped without a submit request.
-- Real entries use FOK limit orders at the current best executable MEXC price.
+- Real entries use FOK limit orders capped at the worst price consumed by the
+  preflight depth simulation.
+- Private trading requests use a persistent `curl_cffi` Chrome 120 session, WEB token,
+  browser headers, and optional `MEXC_COOKIE`/`MEXC_SESSION_COOKIE` cookies.
 
 ## Anti-spam guard
 
@@ -30,8 +44,12 @@
 
 ## Exit and persistence
 
+- Every successful entry is immediately protected by a limit close order at the
+  reference-exchange target. If protection cannot be placed, the entry is flattened.
 - Open positions are monitored from private WebSocket state and executable market prices.
-- Convergence and protective exit rules close positions with reduce/close semantics.
+- Convergence and protective exit rules cancel the outstanding TP before a market close.
+- A hard time-stop, clamped to 3-5 seconds and configured to 4 seconds by default,
+  cancels the TP and market-closes the position even when fresh market data is missing.
 - Completed real trades are stored in PostgreSQL.
 - Paper history and paper configuration are kept only under `logs_paper_bot/`.
 

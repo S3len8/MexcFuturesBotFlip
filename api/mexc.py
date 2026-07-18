@@ -2,11 +2,14 @@ import asyncio
 import hashlib
 import os
 import time
+from http.cookies import SimpleCookie
 from pathlib import Path
 from urllib.parse import urlencode
 
 import aiohttp
 import httpx
+from curl_cffi.requests import AsyncSession as CurlAsyncSession
+from curl_cffi.requests import Session as CurlSession
 from dotenv import load_dotenv
 
 from bot_session import BOT_SESSION
@@ -35,6 +38,10 @@ _contract_sizes: dict[str, dict] = {}
 _last_private_nonce = 0
 _last_private_header_debug: dict = {}
 _REQUEST_JOURNAL_ENABLED = os.getenv("MEXC_REQUEST_JOURNAL", "true").lower() in {"1", "true", "yes", "on"}
+_BROWSER_IMPERSONATE = os.getenv("MEXC_BROWSER_IMPERSONATE", "chrome120").strip() or "chrome120"
+_RAW_SESSION_COOKIE = (os.getenv("MEXC_COOKIE") or os.getenv("MEXC_SESSION_COOKIE") or "").strip()
+_browser_async_session: CurlAsyncSession | None = None
+_browser_sync_session: CurlSession | None = None
 
 
 def _make_sync_client() -> httpx.Client:
@@ -55,7 +62,7 @@ _BASE_HEADERS = {
     "pragma": "no-cache",
     "priority": "u=1, i",
     "referer": "https://www.mexc.com/",
-    "sec-ch-ua": '"Not)A;Brand";v="8", "Chromium";v="138", "Google Chrome";v="138"',
+    "sec-ch-ua": '"Not_A Brand";v="8", "Chromium";v="120", "Google Chrome";v="120"',
     "sec-ch-ua-mobile": "?0",
     "sec-ch-ua-platform": '"Windows"',
     "sec-fetch-dest": "empty",
@@ -64,9 +71,39 @@ _BASE_HEADERS = {
     "user-agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
         "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/138.0.0.0 Safari/537.36"
+        "Chrome/120.0.0.0 Safari/537.36"
     ),
 }
+
+
+def _cookie_dict() -> dict[str, str]:
+    if not _RAW_SESSION_COOKIE:
+        return {}
+    parsed = SimpleCookie()
+    parsed.load(_RAW_SESSION_COOKIE)
+    return {key: morsel.value for key, morsel in parsed.items()}
+
+
+def _get_browser_sync_session() -> CurlSession:
+    global _browser_sync_session
+    if _browser_sync_session is None:
+        _browser_sync_session = CurlSession(
+            headers=dict(_BASE_HEADERS),
+            cookies=_cookie_dict(),
+            impersonate=_BROWSER_IMPERSONATE,
+        )
+    return _browser_sync_session
+
+
+def _get_browser_async_session() -> CurlAsyncSession:
+    global _browser_async_session
+    if _browser_async_session is None:
+        _browser_async_session = CurlAsyncSession(
+            headers=dict(_BASE_HEADERS),
+            cookies=_cookie_dict(),
+            impersonate=_BROWSER_IMPERSONATE,
+        )
+    return _browser_async_session
 
 
 class MexcAuthError(RuntimeError):
@@ -78,15 +115,26 @@ async def _get_session() -> aiohttp.ClientSession:
 
 
 async def close_async_client() -> None:
+    global _browser_async_session, _browser_sync_session
     await BOT_SESSION.close()
+    if _browser_async_session is not None:
+        await _browser_async_session.close()
+        _browser_async_session = None
+    if _browser_sync_session is not None:
+        _browser_sync_session.close()
+        _browser_sync_session = None
 
 
 async def get_async_session_debug() -> dict:
     session = await _get_session()
+    browser = _browser_async_session
     return {
         "session_id": id(session),
         "closed": session.closed,
         "cookie_count": len(session.cookie_jar),
+        "browser_session_id": id(browser) if browser is not None else None,
+        "browser_cookie_count": len(browser.cookies) if browser is not None else len(_cookie_dict()),
+        "browser_impersonate": _BROWSER_IMPERSONATE,
     }
 
 
@@ -142,6 +190,46 @@ def _json_response(resp, raw: str):
     if status != 200:
         raise RuntimeError(f"HTTP {status}: {raw[:300]}")
     return json.loads(raw) if raw else {}
+
+
+def _curl_request(method: str, url: str, params: dict | None = None,
+                  data: dict | list | None = None, headers: dict | None = None,
+                  timeout: int = 10):
+    body = None if data is None else json.dumps(data, separators=(",", ":"))
+    req_headers = dict(headers or {})
+    if body is not None:
+        req_headers["content-length"] = str(len(body.encode()))
+    started_ns = time.perf_counter_ns()
+    resp = _get_browser_sync_session().request(
+        method,
+        url,
+        params=params,
+        data=body,
+        headers=req_headers,
+        timeout=timeout,
+    )
+    _log_private_request_journal(method, url, url, data, req_headers, started_ns, resp.status_code, resp.text)
+    return _json_response(resp, resp.text)
+
+
+async def _curl_request_async(method: str, url: str, params: dict | None = None,
+                              data: dict | list | None = None, headers: dict | None = None,
+                              timeout: int = 10):
+    body = None if data is None else json.dumps(data, separators=(",", ":"))
+    req_headers = dict(headers or {})
+    if body is not None:
+        req_headers["content-length"] = str(len(body.encode()))
+    started_ns = time.perf_counter_ns()
+    resp = await _get_browser_async_session().request(
+        method,
+        url,
+        params=params,
+        data=body,
+        headers=req_headers,
+        timeout=timeout,
+    )
+    _log_private_request_journal(method, url, url, data, req_headers, started_ns, resp.status_code, resp.text)
+    return _json_response(resp, resp.text)
 
 
 def _request(host: str, method: str, path: str, params: dict | None = None,
@@ -221,12 +309,15 @@ async def _request_url_async(url: str, data: dict | list | None = None,
         "request_header_names": sorted(req_headers.keys()),
     }
 
-    session = await _get_session()
     started_ns = time.perf_counter_ns()
-    async with session.post(url, data=body, headers=req_headers, timeout=timeout) as resp:
-        raw = await resp.text()
-        _log_private_request_journal("POST", url, url, data, req_headers, started_ns, resp.status, raw)
-        return _json_response(resp, raw)
+    resp = await _get_browser_async_session().post(
+        url,
+        data=body,
+        headers=req_headers,
+        timeout=timeout,
+    )
+    _log_private_request_journal("POST", url, url, data, req_headers, started_ns, resp.status_code, resp.text)
+    return _json_response(resp, resp.text)
 
 
 async def browser_create_order_async(payload: dict, mhash: str):
@@ -262,10 +353,9 @@ def _private_post_headers(data: dict | list) -> dict:
 
 
 def _private_get(path: str, params: dict | None = None, timeout: int = 10):
-    return _request(
-        _PRIVATE_HOST,
+    return _curl_request(
         "GET",
-        path,
+        f"https://{_PRIVATE_HOST}/api/v1{path}",
         params=params,
         headers=_private_headers(),
         timeout=timeout,
@@ -273,34 +363,31 @@ def _private_get(path: str, params: dict | None = None, timeout: int = 10):
 
 
 async def _private_get_async(path: str, params: dict | None = None, timeout: int = 10):
-    return await _request_async(
-        _PRIVATE_HOST,
+    return await _curl_request_async(
         "GET",
-        path,
+        f"https://{_PRIVATE_HOST}/api/v1{path}",
         params=params,
         headers=_private_headers(),
         timeout=timeout,
     )
 
 
-def _private_post(path: str, data: dict | None = None, timeout: int = 10):
+def _private_post(path: str, data: dict | list | None = None, timeout: int = 10):
     payload = data or {}
-    return _request(
-        _PRIVATE_HOST,
+    return _curl_request(
         "POST",
-        path,
+        f"https://{_PRIVATE_HOST}/api/v1{path}",
         data=payload,
         headers=_private_post_headers(payload),
         timeout=timeout,
     )
 
 
-async def _private_post_async(path: str, data: dict | None = None, timeout: int = 10):
+async def _private_post_async(path: str, data: dict | list | None = None, timeout: int = 10):
     payload = data or {}
-    return await _request_async(
-        _PRIVATE_HOST,
+    return await _curl_request_async(
         "POST",
-        path,
+        f"https://{_PRIVATE_HOST}/api/v1{path}",
         data=payload,
         headers=_private_post_headers(payload),
         timeout=timeout,
@@ -554,6 +641,14 @@ def cancel_all_orders(symbol: str | None = None):
 async def cancel_all_orders_async(symbol: str | None = None):
     data = {"symbol": symbol} if symbol else {}
     return await _private_post_async("/private/order/cancel_all", data)
+
+
+def cancel_orders(order_ids: list[str | int]):
+    return _private_post("/private/order/cancel", list(order_ids))
+
+
+async def cancel_orders_async(order_ids: list[str | int]):
+    return await _private_post_async("/private/order/cancel", list(order_ids))
 
 
 def load_contract_sizes():
