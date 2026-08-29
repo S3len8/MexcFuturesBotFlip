@@ -1,4 +1,3 @@
-import asyncio
 import atexit
 import os
 import signal
@@ -32,8 +31,12 @@ PAPER2_TRADING_COINS_FILE = PAPER_LOG_DIR / "paper2_trading_coins.json"
 PAPER3_TRADING_COINS_FILE = PAPER_LOG_DIR / "paper3_trading_coins.json"
 SETTINGS_FILE = HERE / "settings.json"
 PAPER_SETTINGS_FILE = PAPER_LOG_DIR / "paper_settings.json"
+PAPER_DATA_FILE = PAPER_LOG_DIR / "paper_trades.json"
+PAPER2_DATA_FILE = PAPER_LOG_DIR / "paper2_trades.json"
+PAPER3_DATA_FILE = PAPER_LOG_DIR / "paper3_trades.json"
 CORE_PID_FILE = HERE / "live_trading_core.pid"
 CORE_SCRIPT = HERE / "live_trading_core.py"
+INITIAL_PAPER_BALANCE = 20.0
 
 REDIS_LIVE_STATE_KEY = os.getenv("REDIS_LIVE_STATE_KEY", "cryptobot:live_state")
 REDIS_CORE_COMMAND_KEY = os.getenv("REDIS_CORE_COMMAND_KEY", "cryptobot:core_command")
@@ -82,7 +85,13 @@ def _load_coins(path: Path) -> list[str]:
 
 async def _redis_client():
     import redis.asyncio as redis
-    return redis.from_url(os.getenv("REDIS_URL", "redis://localhost:6381/0"), decode_responses=True)
+
+    return redis.from_url(
+        os.getenv("REDIS_URL", "redis://127.0.0.1:6381/0"),
+        decode_responses=True,
+        socket_connect_timeout=0.5,
+        socket_timeout=0.5,
+    )
 
 
 async def _redis_set_json(key: str, payload: dict, ttl: int = 30):
@@ -94,20 +103,29 @@ async def _redis_set_json(key: str, payload: dict, ttl: int = 30):
 
 
 async def _read_live_state() -> dict | None:
-    client = await _redis_client()
     try:
-        raw = await client.get(REDIS_LIVE_STATE_KEY)
-    finally:
-        await client.aclose()
-    return json.loads(raw) if raw else None
+        client = await _redis_client()
+        try:
+            raw = await client.get(REDIS_LIVE_STATE_KEY)
+        finally:
+            await client.aclose()
+        return json.loads(raw) if raw else None
+    except Exception:
+        return None
 
 
 async def _send_core_command(action: str) -> dict:
     try:
-        await _redis_set_json(REDIS_CORE_COMMAND_KEY, {"action": action, "ts": time.time()}, ttl=30)
+        await _redis_set_json(
+            REDIS_CORE_COMMAND_KEY, {"action": action, "ts": time.time()}, ttl=30
+        )
         return {"success": True, "action": action}
     except Exception as e:
-        return {"success": False, "error": f"Redis command failed: {e}", "action": action}
+        return {
+            "success": False,
+            "error": f"Redis command failed: {e}",
+            "action": action,
+        }
 
 
 def _core_pid() -> int | None:
@@ -125,7 +143,10 @@ def _live_core_pids() -> list[int]:
         if os.name == "nt":
             script = (
                 "Get-CimInstance Win32_Process | "
-                "Where-Object { $_.CommandLine -match 'live_trading_core\\\\.py' } | "
+                "Where-Object { "
+                "$_.Name -match '^python(w)?\\\\.exe$' -and "
+                "$_.CommandLine -match 'live_trading_core\\\\.py' "
+                "} | "
                 "ForEach-Object { $_.ProcessId }"
             )
             result = subprocess.run(
@@ -134,9 +155,22 @@ def _live_core_pids() -> list[int]:
                 text=True,
                 timeout=5,
             )
-            return [int(x.strip()) for x in result.stdout.splitlines() if x.strip().isdigit()]
-        result = subprocess.run(["pgrep", "-f", "live_trading_core.py"], capture_output=True, text=True, timeout=5)
-        return [int(x.strip()) for x in result.stdout.splitlines() if x.strip().isdigit() and int(x.strip()) != os.getpid()]
+            return [
+                int(x.strip())
+                for x in result.stdout.splitlines()
+                if x.strip().isdigit()
+            ]
+        result = subprocess.run(
+            ["pgrep", "-f", "live_trading_core.py"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        return [
+            int(x.strip())
+            for x in result.stdout.splitlines()
+            if x.strip().isdigit() and int(x.strip()) != os.getpid()
+        ]
     except Exception:
         return []
 
@@ -176,13 +210,13 @@ def _core_status() -> dict:
     return {"running": running, "pid": pid, "orphan_pids": orphan_pids}
 
 
-def _start_core_process() -> dict:
+def _start_core_process(*, live_autostart: bool = False) -> dict:
     status = _core_status()
     if status["running"]:
         return {"success": True, "already_running": True, **status}
     env = dict(os.environ)
     env["DASHBOARD_START_CORE"] = "true"
-    env["LIVE_CORE_AUTOSTART"] = "true"
+    env["LIVE_CORE_AUTOSTART"] = "true" if live_autostart else "false"
     creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
     proc = subprocess.Popen(
         [sys.executable, str(CORE_SCRIPT)],
@@ -206,14 +240,28 @@ def _stop_core_process() -> dict:
     try:
         if os.name == "nt":
             for pid in sorted(pids):
-                subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, timeout=10)
+                subprocess.run(
+                    ["taskkill", "/PID", str(pid), "/T", "/F"],
+                    capture_output=True,
+                    timeout=10,
+                )
         else:
             for pid in sorted(pids):
                 os.kill(pid, signal.SIGTERM)
         CORE_PID_FILE.unlink(missing_ok=True)
-        return {"success": True, "running": False, "pid": None, "stopped_pids": sorted(pids)}
+        return {
+            "success": True,
+            "running": False,
+            "pid": None,
+            "stopped_pids": sorted(pids),
+        }
     except Exception as e:
-        return {"success": False, "error": str(e), "running": True, "pid": status.get("pid")}
+        return {
+            "success": False,
+            "error": str(e),
+            "running": True,
+            "pid": status.get("pid"),
+        }
 
 
 def _stop_core_at_exit():
@@ -227,8 +275,98 @@ def _stop_core_at_exit():
 atexit.register(_stop_core_at_exit)
 
 
+def _number(value, default: float = 0.0) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _format_paper_time(value) -> str:
+    timestamp = _number(value)
+    if timestamp <= 0:
+        return ""
+    return datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _fallback_paper_state(path: Path, settings: dict | None = None) -> dict:
+    """Build dashboard data from the durable Paper file when Redis/core is offline."""
+    data = _load_json(path, {})
+    if not isinstance(data, dict):
+        data = {}
+    balance = _number(data.get("balance"), INITIAL_PAPER_BALANCE)
+    margin_used = max(0.0, _number(data.get("margin_used")))
+    total_trades = int(_number(data.get("total_trades")))
+    wins = int(_number(data.get("wins")))
+    losses = int(_number(data.get("losses")))
+
+    positions = []
+    for raw_position in data.get("open_positions", []) or []:
+        if not isinstance(raw_position, dict):
+            continue
+        position = dict(raw_position)
+        entry_price = _number(position.get("entry_price"))
+        opened_at = _number(position.get("open_time"))
+        position.update(
+            {
+                "current_price": entry_price,
+                "pnl": 0.0,
+                "pnl_percent": 0.0,
+                "age": max(0.0, time.time() - opened_at) if opened_at else 0.0,
+                "open_time": _format_paper_time(opened_at),
+            }
+        )
+        positions.append(position)
+
+    trade_history = []
+    for raw_trade in reversed((data.get("trades", []) or [])[-100:]):
+        if not isinstance(raw_trade, dict):
+            continue
+        trade = dict(raw_trade)
+        entry_price = _number(trade.get("entry_price"))
+        exit_price = _number(trade.get("exit_price"))
+        entry_binance = _number(trade.get("entry_binance_price"))
+        exit_binance = _number(trade.get("exit_binance_price"))
+        trade.update(
+            {
+                "open_time": _format_paper_time(trade.get("open_time")),
+                "close_time": _format_paper_time(trade.get("close_time")),
+                "entry_deviation_pct": (
+                    (entry_binance - entry_price) / entry_price * 100
+                    if entry_price and entry_binance
+                    else None
+                ),
+                "exit_deviation_pct": (
+                    (exit_binance - exit_price) / exit_price * 100
+                    if exit_price and exit_binance
+                    else None
+                ),
+            }
+        )
+        trade_history.append(trade)
+
+    return {
+        "enabled": False,
+        "balance": round(balance, 2),
+        "equity": round(balance, 2),
+        "margin_used": round(margin_used, 2),
+        "available_margin": round(balance - margin_used, 2),
+        "total_trades": total_trades,
+        "wins": wins,
+        "losses": losses,
+        "winrate": round(wins / total_trades * 100, 1) if total_trades else 0,
+        "initial_balance": INITIAL_PAPER_BALANCE,
+        "settings": settings or {},
+        "positions": positions,
+        "trade_history": trade_history,
+        "pending_orders": [],
+        "recent_orders": [],
+    }
+
+
 async def _fallback_state() -> dict:
     settings = _load_json(SETTINGS_FILE, DEFAULT_SETTINGS)
+    paper_settings = _load_json(PAPER_SETTINGS_FILE, DEFAULT_PAPER_SETTINGS)
     return {
         "bot_status": "stopped",
         "trading": False,
@@ -247,11 +385,15 @@ async def _fallback_state() -> dict:
         "session_orders": 0,
         "orders_last_hour": 0,
         "settings": settings,
-        "real_strategy": {"settings": {}, "effective_settings": settings, "auto_bans": []},
+        "real_strategy": {
+            "settings": {},
+            "effective_settings": settings,
+            "auto_bans": [],
+        },
         "fee_kill": {"triggered": False, "reason": ""},
-        "paper": {"enabled": False, "balance": 0, "equity": 0, "positions": [], "trades": []},
-        "paper2": {"enabled": False, "balance": 0, "equity": 0, "positions": [], "trades": []},
-        "paper3": {"enabled": False, "balance": 0, "equity": 0, "positions": [], "trades": []},
+        "paper": _fallback_paper_state(PAPER_DATA_FILE, paper_settings),
+        "paper2": _fallback_paper_state(PAPER2_DATA_FILE),
+        "paper3": _fallback_paper_state(PAPER3_DATA_FILE),
         "updated_at": datetime.utcnow().strftime("%H:%M:%S UTC"),
     }
 
@@ -283,7 +425,9 @@ async def api_live():
     core = _core_status()
     state["core"] = core
     state["trading"] = bool(core["running"] and state.get("trading"))
-    state["bot_status"] = "running" if state["trading"] else ("paused" if core["running"] else "stopped")
+    state["bot_status"] = (
+        "running" if state["trading"] else ("paused" if core["running"] else "stopped")
+    )
     return JSONResponse(state)
 
 
@@ -291,7 +435,7 @@ async def api_live():
 async def trading_start():
     status = _core_status()
     if not status["running"]:
-        result = _start_core_process()
+        result = _start_core_process(live_autostart=True)
         return JSONResponse({**result, "message": "Trading core started"})
     result = await _send_core_command("resume")
     return JSONResponse({**result, **_core_status(), "message": "Trading resumed"})
@@ -310,22 +454,30 @@ async def emergency_stop():
 
 @app.get("/api/trade_history")
 async def api_trade_history(limit: int = 100):
-    return JSONResponse({"trades": await db.get_trade_history_async(limit=min(limit, 1000))})
+    return JSONResponse(
+        {"trades": await db.get_trade_history_async(limit=min(limit, 1000))}
+    )
 
 
 @app.get("/api/paper2/history")
 async def api_paper2_history(limit: int = 500):
-    return JSONResponse({"trades": await db.get_paper2_trade_history_async(limit=min(limit, 5000))})
+    return JSONResponse(
+        {"trades": await db.get_paper2_trade_history_async(limit=min(limit, 5000))}
+    )
 
 
 @app.get("/api/paper3/history")
 async def api_paper3_history(limit: int = 500):
-    return JSONResponse({"trades": await db.get_paper3_trade_history_async(limit=min(limit, 5000))})
+    return JSONResponse(
+        {"trades": await db.get_paper3_trade_history_async(limit=min(limit, 5000))}
+    )
 
 
 @app.get("/api/paper/db_history")
 async def api_paper_db_history(limit: int = 500):
-    return JSONResponse({"trades": await db.get_paper_trade_history_async(limit=min(limit, 5000))})
+    return JSONResponse(
+        {"trades": await db.get_paper_trade_history_async(limit=min(limit, 5000))}
+    )
 
 
 @app.get("/api/trading_coins")
@@ -397,25 +549,77 @@ async def api_set_paper_settings(req: Request):
 
 @app.post("/api/close_position")
 async def api_close_position():
-    return JSONResponse({"success": False, "error": "Close positions from live_trading_core, not dashboard"})
+    return JSONResponse(
+        {
+            "success": False,
+            "error": "Close positions from live_trading_core, not dashboard",
+        }
+    )
 
 
 @app.post("/api/bans/clear")
 async def api_clear_bans():
-    return JSONResponse({"success": False, "error": "Ban management belongs to live_trading_core"})
+    return JSONResponse(
+        {"success": False, "error": "Ban management belongs to live_trading_core"}
+    )
+
+
+async def _send_paper_command(mode: str, action: str) -> JSONResponse:
+    status = _core_status()
+    if not status["running"]:
+        started = _start_core_process(live_autostart=False)
+        if not started.get("success"):
+            return JSONResponse(started)
+    command = f"{mode}_{action}"
+    result = await _send_core_command(command)
+    return JSONResponse(
+        {**result, **_core_status(), "message": f"{mode} {action} requested"}
+    )
 
 
 @app.post("/api/paper/start")
+async def api_paper_start():
+    return await _send_paper_command("paper", "start")
+
+
 @app.post("/api/paper/stop")
+async def api_paper_stop():
+    return await _send_paper_command("paper", "stop")
+
+
 @app.post("/api/paper/reset")
+async def api_paper_reset():
+    return await _send_paper_command("paper", "reset")
+
+
 @app.post("/api/paper2/start")
+async def api_paper2_start():
+    return await _send_paper_command("paper2", "start")
+
+
 @app.post("/api/paper2/stop")
+async def api_paper2_stop():
+    return await _send_paper_command("paper2", "stop")
+
+
 @app.post("/api/paper2/reset")
+async def api_paper2_reset():
+    return await _send_paper_command("paper2", "reset")
+
+
 @app.post("/api/paper3/start")
+async def api_paper3_start():
+    return await _send_paper_command("paper3", "start")
+
+
 @app.post("/api/paper3/stop")
+async def api_paper3_stop():
+    return await _send_paper_command("paper3", "stop")
+
+
 @app.post("/api/paper3/reset")
-async def api_disabled_paper_controls():
-    return JSONResponse({"success": False, "error": "Paper controls are disabled in lightweight dashboard"})
+async def api_paper3_reset():
+    return await _send_paper_command("paper3", "reset")
 
 
 @app.get("/api/trades/csv")
@@ -439,5 +643,32 @@ async def real_trades_csv():
 
 
 if __name__ == "__main__":
-    print("CryptoBot lightweight dashboard: http://localhost:5000")
-    uvicorn.run("web_dashboard:app", host="0.0.0.0", port=5000, log_level="warning", reload=False)
+    dashboard_url = "http://localhost:5000"
+    print(f"CryptoBot dashboard is starting: {dashboard_url}", flush=True)
+    if os.getenv("DASHBOARD_OPEN_BROWSER", "true").lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }:
+        import socket
+        import threading
+        import webbrowser
+
+        def open_browser_when_ready():
+            for _ in range(120):
+                try:
+                    with socket.create_connection(("127.0.0.1", 5000), timeout=0.2):
+                        webbrowser.open(dashboard_url)
+                        return
+                except OSError:
+                    time.sleep(0.25)
+
+        threading.Thread(target=open_browser_when_ready, daemon=True).start()
+    uvicorn.run(
+        "web_dashboard:app",
+        host="0.0.0.0",
+        port=5000,
+        log_level="info",
+        reload=False,
+    )

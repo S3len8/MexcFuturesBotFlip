@@ -3,6 +3,7 @@ __pycache__/
 *.py[cod]
 *.pid
 .idea/
+Scripts/
 logs/
 logs_paper_bot/*.log
 paper*_trades.json

@@ -597,7 +597,7 @@ td.open-status.closed { background: rgba(156,163,175,0.15); color: #9CA3AF; }
     <button class="coins-btn" id="paperCoinsBtn">
       <span>🪙</span> <span id="paperCoinsLabel">All</span>
     </button>
-    <button class="settings-btn" id="paperSettingsBtn">
+    <button class="settings-btn" id="paperSettingsBtn" title="Paper Trading uses Real Trading settings">
       <span>⚙</span>
     </button>
     <button class="emergency-btn" id="paperResetBtn" style="background:#374151;border-color:#6B7280;padding:10px 16px">
@@ -610,6 +610,7 @@ td.open-status.closed { background: rgba(156,163,175,0.15); color: #9CA3AF; }
   <div class="stat-card">
     <div class="stat-card-label">Open Positions</div>
     <div class="stat-card-value" id="psOpenCount">0</div>
+    <div class="stat-card-sub" id="psPendingOrders">REST pending: 0</div>
   </div>
   <div class="stat-card">
     <div class="stat-card-label">Winrate</div>
@@ -1463,7 +1464,20 @@ fetchData = async function() {
 
     // Paper stats
     const paperPositions = paper.positions || [];
+    const pendingPaperOrders = paper.pending_orders || [];
     document.getElementById('psOpenCount').textContent = paperPositions.length;
+    const pendingOrderEl = document.getElementById('psPendingOrders');
+    if (pendingOrderEl) {
+      if (pendingPaperOrders.length) {
+        const nextOrder = pendingPaperOrders[0];
+        pendingOrderEl.textContent = 'REST pending: ' + pendingPaperOrders.length
+          + ' · ' + String(nextOrder.kind || '').toUpperCase()
+          + ' ' + (nextOrder.symbol || '')
+          + ' · ' + fmt(nextOrder.remaining_ms || 0, 0) + ' ms';
+      } else {
+        pendingOrderEl.textContent = 'REST pending: 0';
+      }
+    }
     document.getElementById('psWinrate').textContent = (paper.winrate || 0) + '%';
     document.getElementById('psWinrateSub').textContent = 'W ' + (paper.wins || 0) + ' / L ' + (paper.losses || 0);
     document.getElementById('psTotalTrades').textContent = paper.total_trades || 0;
@@ -1661,13 +1675,7 @@ document.getElementById('paperCoinsBtn').addEventListener('click', () => {
 
 // Paper settings
 document.getElementById('paperSettingsBtn').addEventListener('click', () => {
-  const s = (window._lastPaperSettings || {});
-  document.getElementById('psMargin').value = s.margin_per_trade ?? 5;
-  document.getElementById('psLeverage').value = s.leverage ?? 50;
-  document.getElementById('psStopLoss').value = s.stop_loss_pct ?? -5;
-  document.getElementById('psTakeProfit').value = s.take_profit_pct ?? 5;
-  document.getElementById('psStaleTimeout').value = s.stale_timeout_sec ?? 180;
-  document.getElementById('paperSettingsModal').classList.add('active');
+  document.getElementById('settingsBtn').click();
 });
 document.getElementById('paperSettingsCancel').addEventListener('click', () => {
   document.getElementById('paperSettingsModal').classList.remove('active');

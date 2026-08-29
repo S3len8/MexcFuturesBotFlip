@@ -7,9 +7,6 @@ class BotSession:
     def __init__(self):
         self._http_sessions: dict[int, aiohttp.ClientSession] = {}
 
-    async def init(self) -> aiohttp.ClientSession:
-        return await self.http_session()
-
     async def http_session(self) -> aiohttp.ClientSession:
         loop_id = id(asyncio.get_running_loop())
         session = self._http_sessions.get(loop_id)

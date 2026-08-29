@@ -53,6 +53,22 @@
 - Completed real trades are stored in PostgreSQL.
 - Paper history and paper configuration are kept only under `logs_paper_bot/`.
 
+## Paper Trading parity
+
+- The primary Paper Trading mode consumes the same confirmed live signals and the
+  same fresh executable Binance/MEXC books as Real Trading.
+- Entries are simulated with the visible multi-level MEXC VWAP and the same depth,
+  slippage, minimum-order, leverage, and risk limits as a real entry.
+- Entry, protective-TP, and market-close REST requests remain pending for a random
+  0.3-0.5 seconds without blocking the price stream. A pending FOK entry is then
+  filled or rejected against the latest MEXC book, so movement during latency is
+  reflected in execution.
+- Protective TP fills use the maker rate; convergence and time-stop market exits
+  consume the opposite side of the visible book and use the taker rate.
+- Contract size, rounded volume, entry/exit fees, liquidation checks, and net PnL
+  are reflected in the paper balance. Open positions survive a core restart.
+- Paper2 and Paper3 remain separate experimental strategies.
+
 ## Runtime
 
 - `web_dashboard.py` is the dashboard/process controller.

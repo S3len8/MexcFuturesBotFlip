@@ -1,6 +1,5 @@
 import asyncio
 import os
-import time
 from functools import partial
 from datetime import datetime, timezone
 from dotenv import load_dotenv
@@ -27,6 +26,7 @@ def _get_conn():
     global _conn
     if _conn is None or _conn.closed:
         import psycopg2
+
         _conn = psycopg2.connect(**DB_CONFIG)
         _conn.autocommit = True
     return _conn
@@ -34,6 +34,7 @@ def _get_conn():
 
 def init_db():
     import psycopg2
+
     try:
         conn = psycopg2.connect(**DB_CONFIG)
     except psycopg2.OperationalError:
@@ -112,7 +113,9 @@ def init_db():
     }
     for col, ddl in columns.items():
         try:
-            cur.execute(f"ALTER TABLE closed_trades ADD COLUMN IF NOT EXISTS {col} {ddl}")
+            cur.execute(
+                f"ALTER TABLE closed_trades ADD COLUMN IF NOT EXISTS {col} {ddl}"
+            )
         except Exception:
             pass
     try:
@@ -158,7 +161,9 @@ def init_db():
     }
     for col, ddl in paper_columns.items():
         try:
-            cur.execute(f"ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS {col} {ddl}")
+            cur.execute(
+                f"ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS {col} {ddl}"
+            )
         except Exception:
             pass
     _ensure_paper2_table(cur)
@@ -211,7 +216,9 @@ def _ensure_paper2_table(cur):
     }
     for col, ddl in paper2_columns.items():
         try:
-            cur.execute(f"ALTER TABLE paper2_trades ADD COLUMN IF NOT EXISTS {col} {ddl}")
+            cur.execute(
+                f"ALTER TABLE paper2_trades ADD COLUMN IF NOT EXISTS {col} {ddl}"
+            )
         except Exception:
             pass
 
@@ -258,34 +265,56 @@ def _ensure_paper3_table(cur):
     }
     for col, ddl in paper3_columns.items():
         try:
-            cur.execute(f"ALTER TABLE paper3_trades ADD COLUMN IF NOT EXISTS {col} {ddl}")
+            cur.execute(
+                f"ALTER TABLE paper3_trades ADD COLUMN IF NOT EXISTS {col} {ddl}"
+            )
         except Exception:
             pass
 
 
-def save_trade(symbol: str, side: str, entry_price: float, exit_price: float,
-               volume: float, pnl: float, pnl_percent: float,
-               reason: str, opened_at: float,
-               entry_binance_price: float = None, exit_binance_price: float = None,
-               entry_binance_bid: float = None, entry_binance_ask: float = None,
-               entry_fee: float = 0.0, exit_fee: float = 0.0,
-               entry_mexc_bid: float = None, entry_mexc_ask: float = None,
-               entry_mexc_bid_qty: float = None, entry_mexc_ask_qty: float = None,
-               exit_mexc_bid: float = None, exit_mexc_ask: float = None,
-               exit_mexc_bid_qty: float = None, exit_mexc_ask_qty: float = None,
-               exit_binance_bid: float = None, exit_binance_ask: float = None,
-               intended_exit_price: float = None, intended_exit_bid: float = None,
-               intended_exit_ask: float = None):
+def save_trade(
+    symbol: str,
+    side: str,
+    entry_price: float,
+    exit_price: float,
+    volume: float,
+    pnl: float,
+    pnl_percent: float,
+    reason: str,
+    opened_at: float,
+    entry_binance_price: float = None,
+    exit_binance_price: float = None,
+    entry_binance_bid: float = None,
+    entry_binance_ask: float = None,
+    entry_fee: float = 0.0,
+    exit_fee: float = 0.0,
+    entry_mexc_bid: float = None,
+    entry_mexc_ask: float = None,
+    entry_mexc_bid_qty: float = None,
+    entry_mexc_ask_qty: float = None,
+    exit_mexc_bid: float = None,
+    exit_mexc_ask: float = None,
+    exit_mexc_bid_qty: float = None,
+    exit_mexc_ask_qty: float = None,
+    exit_binance_bid: float = None,
+    exit_binance_ask: float = None,
+    intended_exit_price: float = None,
+    intended_exit_bid: float = None,
+    intended_exit_ask: float = None,
+):
     try:
         total_fee = (entry_fee or 0.0) + (exit_fee or 0.0)
         reason = str(reason or "")[:MAX_REASON_LEN]
         conn = _get_conn()
         cur = conn.cursor()
         try:
-            cur.execute("ALTER TABLE closed_trades ALTER COLUMN reason TYPE VARCHAR(160)")
+            cur.execute(
+                "ALTER TABLE closed_trades ALTER COLUMN reason TYPE VARCHAR(160)"
+            )
         except Exception:
             pass
-        cur.execute("""
+        cur.execute(
+            """
             INSERT INTO closed_trades
                 (symbol, side, entry_price, exit_price, volume, pnl, pnl_percent, reason, opened_at,
                  entry_binance_price, entry_binance_bid, entry_binance_ask, exit_binance_price,
@@ -295,17 +324,41 @@ def save_trade(symbol: str, side: str, entry_price: float, exit_price: float,
                  intended_exit_price, intended_exit_bid, intended_exit_ask,
                  entry_fee, exit_fee, total_fee)
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-        """, (
-            symbol, side, entry_price, exit_price, volume,
-            pnl, pnl_percent,
-            reason, datetime.fromtimestamp(opened_at, tz=timezone.utc).replace(tzinfo=None) if opened_at else None,
-            entry_binance_price, entry_binance_bid, entry_binance_ask, exit_binance_price,
-            entry_mexc_bid, entry_mexc_ask, entry_mexc_bid_qty, entry_mexc_ask_qty,
-            exit_mexc_bid, exit_mexc_ask, exit_mexc_bid_qty, exit_mexc_ask_qty,
-            exit_binance_bid, exit_binance_ask,
-            intended_exit_price, intended_exit_bid, intended_exit_ask,
-            entry_fee, exit_fee, total_fee,
-        ))
+        """,
+            (
+                symbol,
+                side,
+                entry_price,
+                exit_price,
+                volume,
+                pnl,
+                pnl_percent,
+                reason,
+                datetime.fromtimestamp(opened_at, tz=timezone.utc).replace(tzinfo=None)
+                if opened_at
+                else None,
+                entry_binance_price,
+                entry_binance_bid,
+                entry_binance_ask,
+                exit_binance_price,
+                entry_mexc_bid,
+                entry_mexc_ask,
+                entry_mexc_bid_qty,
+                entry_mexc_ask_qty,
+                exit_mexc_bid,
+                exit_mexc_ask,
+                exit_mexc_bid_qty,
+                exit_mexc_ask_qty,
+                exit_binance_bid,
+                exit_binance_ask,
+                intended_exit_price,
+                intended_exit_bid,
+                intended_exit_ask,
+                entry_fee,
+                exit_fee,
+                total_fee,
+            ),
+        )
         cur.close()
     except Exception as e:
         logger.exception("[DB] Trade save error: %s", e)
@@ -315,7 +368,8 @@ def get_trade_history(limit: int = 100) -> list[dict]:
     try:
         conn = _get_conn()
         cur = conn.cursor()
-        cur.execute("""
+        cur.execute(
+            """
             SELECT id, symbol, side, entry_price, exit_price, volume,
                    pnl, pnl_percent, reason, opened_at, closed_at,
                    entry_binance_price, entry_binance_bid, entry_binance_ask, exit_binance_price,
@@ -327,7 +381,9 @@ def get_trade_history(limit: int = 100) -> list[dict]:
             FROM closed_trades
             ORDER BY closed_at DESC
             LIMIT %s
-        """, (limit,))
+        """,
+            (limit,),
+        )
         rows = cur.fetchall()
         cur.close()
         return [
@@ -371,47 +427,35 @@ def get_trade_history(limit: int = 100) -> list[dict]:
         return []
 
 
-def repair_real_trade_execution_fields() -> int:
-    try:
-        conn = _get_conn()
-        cur = conn.cursor()
-        cur.execute("""
-            UPDATE closed_trades
-            SET exit_mexc_ask = exit_price
-            WHERE side = 'SHORT'
-              AND exit_price IS NOT NULL
-              AND (exit_mexc_ask IS NULL OR ABS(exit_mexc_ask - exit_price) > 0.000000001)
-        """)
-        short_count = cur.rowcount
-        cur.execute("""
-            UPDATE closed_trades
-            SET exit_mexc_bid = exit_price
-            WHERE side = 'LONG'
-              AND exit_price IS NOT NULL
-              AND (exit_mexc_bid IS NULL OR ABS(exit_mexc_bid - exit_price) > 0.000000001)
-        """)
-        long_count = cur.rowcount
-        cur.close()
-        return int(short_count or 0) + int(long_count or 0)
-    except Exception as e:
-        logger.exception("[DB] Trade execution field repair error: %s", e)
-        return 0
-
-
-def _save_paper_trade_to_table(table: str, symbol: str, side: str, entry_price: float, exit_price: float,
-                               volume: float, margin: float, leverage: int,
-                               pnl: float, pnl_percent: float, reason: str,
-                               opened_at: float, closed_at: float,
-                               entry_binance_price: float = None, exit_binance_price: float = None,
-                               entry_fee: float = 0.0, exit_fee: float = 0.0,
-                               stop_against_pct: float = None):
+def _save_paper_trade_to_table(
+    table: str,
+    symbol: str,
+    side: str,
+    entry_price: float,
+    exit_price: float,
+    volume: float,
+    margin: float,
+    leverage: int,
+    pnl: float,
+    pnl_percent: float,
+    reason: str,
+    opened_at: float,
+    closed_at: float,
+    entry_binance_price: float = None,
+    exit_binance_price: float = None,
+    entry_fee: float = 0.0,
+    exit_fee: float = 0.0,
+    stop_against_pct: float = None,
+):
     if table not in {"paper_trades", "paper2_trades", "paper3_trades"}:
         raise ValueError(f"Unsupported paper trade table: {table}")
     try:
         entry_deviation_pct = None
         exit_deviation_pct = None
         if entry_binance_price and entry_price:
-            entry_deviation_pct = (entry_binance_price - entry_price) / entry_price * 100
+            entry_deviation_pct = (
+                (entry_binance_price - entry_price) / entry_price * 100
+            )
         if exit_binance_price and exit_price:
             exit_deviation_pct = (exit_binance_price - exit_price) / exit_price * 100
         total_fee = (entry_fee or 0.0) + (exit_fee or 0.0)
@@ -419,78 +463,197 @@ def _save_paper_trade_to_table(table: str, symbol: str, side: str, entry_price: 
         conn = _get_conn()
         cur = conn.cursor()
         if table in {"paper2_trades", "paper3_trades"}:
-            cur.execute("""
-                INSERT INTO """ + table + """
+            cur.execute(
+                """
+                INSERT INTO """
+                + table
+                + """
                     (symbol, side, entry_price, exit_price, entry_binance_price, exit_binance_price,
                      entry_deviation_pct, exit_deviation_pct, volume, margin, leverage,
                      pnl, pnl_percent, reason, hold_seconds, stop_against_pct,
                      entry_fee, exit_fee, total_fee, opened_at, closed_at)
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-            """, (
-                symbol, side, entry_price, exit_price, entry_binance_price, exit_binance_price,
-                entry_deviation_pct, exit_deviation_pct, volume, margin, leverage,
-                pnl, pnl_percent, reason, hold_seconds, stop_against_pct, entry_fee, exit_fee, total_fee,
-                datetime.fromtimestamp(opened_at) if opened_at else None,
-                datetime.fromtimestamp(closed_at) if closed_at else None,
-            ))
+            """,
+                (
+                    symbol,
+                    side,
+                    entry_price,
+                    exit_price,
+                    entry_binance_price,
+                    exit_binance_price,
+                    entry_deviation_pct,
+                    exit_deviation_pct,
+                    volume,
+                    margin,
+                    leverage,
+                    pnl,
+                    pnl_percent,
+                    reason,
+                    hold_seconds,
+                    stop_against_pct,
+                    entry_fee,
+                    exit_fee,
+                    total_fee,
+                    datetime.fromtimestamp(opened_at) if opened_at else None,
+                    datetime.fromtimestamp(closed_at) if closed_at else None,
+                ),
+            )
         else:
-            cur.execute("""
+            cur.execute(
+                """
                 INSERT INTO paper_trades
                 (symbol, side, entry_price, exit_price, entry_binance_price, exit_binance_price,
                  entry_deviation_pct, exit_deviation_pct, volume, margin, leverage,
                  pnl, pnl_percent, reason, hold_seconds, entry_fee, exit_fee, total_fee,
                  opened_at, closed_at)
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-            """, (
-                symbol, side, entry_price, exit_price, entry_binance_price, exit_binance_price,
-                entry_deviation_pct, exit_deviation_pct, volume, margin, leverage,
-                pnl, pnl_percent, reason, hold_seconds, entry_fee, exit_fee, total_fee,
-                datetime.fromtimestamp(opened_at) if opened_at else None,
-                datetime.fromtimestamp(closed_at) if closed_at else None,
-            ))
+            """,
+                (
+                    symbol,
+                    side,
+                    entry_price,
+                    exit_price,
+                    entry_binance_price,
+                    exit_binance_price,
+                    entry_deviation_pct,
+                    exit_deviation_pct,
+                    volume,
+                    margin,
+                    leverage,
+                    pnl,
+                    pnl_percent,
+                    reason,
+                    hold_seconds,
+                    entry_fee,
+                    exit_fee,
+                    total_fee,
+                    datetime.fromtimestamp(opened_at) if opened_at else None,
+                    datetime.fromtimestamp(closed_at) if closed_at else None,
+                ),
+            )
         cur.close()
     except Exception as e:
         logger.exception("[DB] %s save error: %s", table, e)
 
 
-def save_paper_trade(symbol: str, side: str, entry_price: float, exit_price: float,
-                     volume: float, margin: float, leverage: int,
-                     pnl: float, pnl_percent: float, reason: str,
-                     opened_at: float, closed_at: float,
-                     entry_binance_price: float = None, exit_binance_price: float = None,
-                     entry_fee: float = 0.0, exit_fee: float = 0.0):
+def save_paper_trade(
+    symbol: str,
+    side: str,
+    entry_price: float,
+    exit_price: float,
+    volume: float,
+    margin: float,
+    leverage: int,
+    pnl: float,
+    pnl_percent: float,
+    reason: str,
+    opened_at: float,
+    closed_at: float,
+    entry_binance_price: float = None,
+    exit_binance_price: float = None,
+    entry_fee: float = 0.0,
+    exit_fee: float = 0.0,
+):
     _save_paper_trade_to_table(
-        "paper_trades", symbol, side, entry_price, exit_price, volume, margin, leverage,
-        pnl, pnl_percent, reason, opened_at, closed_at, entry_binance_price, exit_binance_price,
-        entry_fee, exit_fee,
+        "paper_trades",
+        symbol,
+        side,
+        entry_price,
+        exit_price,
+        volume,
+        margin,
+        leverage,
+        pnl,
+        pnl_percent,
+        reason,
+        opened_at,
+        closed_at,
+        entry_binance_price,
+        exit_binance_price,
+        entry_fee,
+        exit_fee,
     )
 
 
-def save_paper2_trade(symbol: str, side: str, entry_price: float, exit_price: float,
-                      volume: float, margin: float, leverage: int,
-                      pnl: float, pnl_percent: float, reason: str,
-                      opened_at: float, closed_at: float,
-                      entry_binance_price: float = None, exit_binance_price: float = None,
-                      entry_fee: float = 0.0, exit_fee: float = 0.0,
-                      stop_against_pct: float = 0.1):
+def save_paper2_trade(
+    symbol: str,
+    side: str,
+    entry_price: float,
+    exit_price: float,
+    volume: float,
+    margin: float,
+    leverage: int,
+    pnl: float,
+    pnl_percent: float,
+    reason: str,
+    opened_at: float,
+    closed_at: float,
+    entry_binance_price: float = None,
+    exit_binance_price: float = None,
+    entry_fee: float = 0.0,
+    exit_fee: float = 0.0,
+    stop_against_pct: float = 0.1,
+):
     _save_paper_trade_to_table(
-        "paper2_trades", symbol, side, entry_price, exit_price, volume, margin, leverage,
-        pnl, pnl_percent, reason, opened_at, closed_at, entry_binance_price, exit_binance_price,
-        entry_fee, exit_fee, stop_against_pct,
+        "paper2_trades",
+        symbol,
+        side,
+        entry_price,
+        exit_price,
+        volume,
+        margin,
+        leverage,
+        pnl,
+        pnl_percent,
+        reason,
+        opened_at,
+        closed_at,
+        entry_binance_price,
+        exit_binance_price,
+        entry_fee,
+        exit_fee,
+        stop_against_pct,
     )
 
 
-def save_paper3_trade(symbol: str, side: str, entry_price: float, exit_price: float,
-                      volume: float, margin: float, leverage: int,
-                      pnl: float, pnl_percent: float, reason: str,
-                      opened_at: float, closed_at: float,
-                      entry_binance_price: float = None, exit_binance_price: float = None,
-                      entry_fee: float = 0.0, exit_fee: float = 0.0,
-                      stop_against_pct: float = 0.12):
+def save_paper3_trade(
+    symbol: str,
+    side: str,
+    entry_price: float,
+    exit_price: float,
+    volume: float,
+    margin: float,
+    leverage: int,
+    pnl: float,
+    pnl_percent: float,
+    reason: str,
+    opened_at: float,
+    closed_at: float,
+    entry_binance_price: float = None,
+    exit_binance_price: float = None,
+    entry_fee: float = 0.0,
+    exit_fee: float = 0.0,
+    stop_against_pct: float = 0.12,
+):
     _save_paper_trade_to_table(
-        "paper3_trades", symbol, side, entry_price, exit_price, volume, margin, leverage,
-        pnl, pnl_percent, reason, opened_at, closed_at, entry_binance_price, exit_binance_price,
-        entry_fee, exit_fee, stop_against_pct,
+        "paper3_trades",
+        symbol,
+        side,
+        entry_price,
+        exit_price,
+        volume,
+        margin,
+        leverage,
+        pnl,
+        pnl_percent,
+        reason,
+        opened_at,
+        closed_at,
+        entry_binance_price,
+        exit_binance_price,
+        entry_fee,
+        exit_fee,
+        stop_against_pct,
     )
 
 
@@ -512,8 +675,11 @@ def _get_paper_trade_history_from_table(table: str, limit: int = 100) -> list[di
     try:
         conn = _get_conn()
         cur = conn.cursor()
-        stop_col = ", stop_against_pct" if table in {"paper2_trades", "paper3_trades"} else ""
-        cur.execute(f"""
+        stop_col = (
+            ", stop_against_pct" if table in {"paper2_trades", "paper3_trades"} else ""
+        )
+        cur.execute(
+            f"""
             SELECT id, symbol, side, entry_price, exit_price,
                    entry_binance_price, exit_binance_price,
                    entry_deviation_pct, exit_deviation_pct,
@@ -522,7 +688,9 @@ def _get_paper_trade_history_from_table(table: str, limit: int = 100) -> list[di
             FROM {table}
             ORDER BY closed_at DESC
             LIMIT %s
-        """, (limit,))
+        """,
+            (limit,),
+        )
         rows = cur.fetchall()
         cur.close()
         result = []
@@ -548,8 +716,12 @@ def _get_paper_trade_history_from_table(table: str, limit: int = 100) -> list[di
                 "entry_fee": r[16 + offset],
                 "exit_fee": r[17 + offset],
                 "total_fee": r[18 + offset],
-                "opened_at": r[19 + offset].strftime("%Y-%m-%d %H:%M:%S") if r[19 + offset] else "",
-                "closed_at": r[20 + offset].strftime("%Y-%m-%d %H:%M:%S") if r[20 + offset] else "",
+                "opened_at": r[19 + offset].strftime("%Y-%m-%d %H:%M:%S")
+                if r[19 + offset]
+                else "",
+                "closed_at": r[20 + offset].strftime("%Y-%m-%d %H:%M:%S")
+                if r[20 + offset]
+                else "",
             }
             if table in {"paper2_trades", "paper3_trades"}:
                 item["stop_against_pct"] = r[16]
@@ -566,22 +738,6 @@ async def _to_thread(func, *args, **kwargs):
 
 async def init_db_async():
     return await _to_thread(init_db)
-
-
-async def save_trade_async(**kwargs):
-    return await _to_thread(save_trade, **kwargs)
-
-
-async def save_paper_trade_async(**kwargs):
-    return await _to_thread(save_paper_trade, **kwargs)
-
-
-async def save_paper2_trade_async(**kwargs):
-    return await _to_thread(save_paper2_trade, **kwargs)
-
-
-async def save_paper3_trade_async(**kwargs):
-    return await _to_thread(save_paper3_trade, **kwargs)
 
 
 async def get_trade_history_async(limit: int = 100) -> list[dict]:
